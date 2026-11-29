@@ -344,4 +344,15 @@ describe('OKF index files', () => {
       )
       expect(renderOkfIndex(sections).startsWith('# Guides\n')).toBe(true)
    })
+
+   it('writes the title as the only top-level heading, sections below it', () => {
+      const text = renderOkfIndex(
+         [{ heading: 'Guides', entries: [{ title: 'Teams', href: 'teams/' }] }],
+         { okfVersion: true, title: '  Knowledge\n base ', preamble: 'Curated by Ada.' }
+      )
+      expect(text).toBe(
+         '---\nokf_version: "0.2"\n---\n\n# Knowledge base\n\nCurated by Ada.\n\n## Guides\n\n* [Teams](teams/)\n'
+      )
+      expect(text.match(/^# /gm)).toHaveLength(1)
+   })
 })

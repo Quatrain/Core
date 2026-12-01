@@ -4,9 +4,31 @@ import {
    Log,
    LogLevel,
 } from '@quatrain/log'
-import persist from 'node-persist'
-import { spawn } from 'node:child_process'
-import which from 'which'
+import type NodePersist from 'node-persist'
+import type * as ChildProcess from 'node:child_process'
+import type Which from 'which'
+
+/**
+ * Node.js-only modules, resolved on first use rather than at import time.
+ *
+ * Loading them eagerly makes `@quatrain/core` (and every package depending on it,
+ * such as `@quatrain/http`) crash in browser bundles, where `process` is undefined
+ * (`which` → `isexe` reads `process.platform` at module evaluation).
+ * Keep any new Node-only dependency behind such a lazy accessor.
+ */
+const nodeModules: {
+   persist?: typeof NodePersist
+   childProcess?: typeof ChildProcess
+   which?: typeof Which
+} = {}
+
+const loadPersist = (): typeof NodePersist =>
+   (nodeModules.persist ??= require('node-persist'))
+
+const loadChildProcess = (): typeof ChildProcess =>
+   (nodeModules.childProcess ??= require('node:child_process'))
+
+const loadWhich = (): typeof Which => (nodeModules.which ??= require('which'))
 
 /**
  * Core foundation class for Quatrain architecture.
@@ -15,8 +37,12 @@ import which from 'which'
 export class Core {
    /** Identifying namespace for this core component. */
    static readonly me = this.name
-   /** Persistent key-value storage engine reference. */
-   static readonly storage = persist
+   /**
+    * Persistent key-value storage engine reference (Node.js only, loaded on first access).
+    */
+   static get storage(): typeof NodePersist {
+      return loadPersist()
+   }
    /** Context prefix string for scoped storage keys. */
    static readonly storagePrefix = 'core'
    /** Dictionary holding registered active Quatrain models/components. */
@@ -134,7 +160,10 @@ export class Core {
          Core.info(`Executing command ${command} in ${cwd} with arguments:`)
          args.forEach((arg) => console.log(`\t${arg}`))
          return new Promise((resolve, reject) => {
-            const child = spawn(command, args, { cwd, shell: false })
+            const child = loadChildProcess().spawn(command, args, {
+               cwd,
+               shell: false,
+            })
 
             child.stdout.on('data', (data: Buffer) =>
                Core.debug(data.toString())
@@ -167,7 +196,7 @@ export class Core {
     * @returns The resolved system path.
     */
    static readonly getSystemCommandPath = (command: string): Promise<string> =>
-      which(command)
+      loadWhich()(command)
 
    /**
     * Execution suspension utility blocking the event loop context.

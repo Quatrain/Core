@@ -6,6 +6,7 @@ import {
    encodeMsgPack,
    isMsgPackRequested,
    msgPackContentNegotiation,
+   shouldRespondMsgPack,
 } from './MsgPack'
 
 const mockRequest = (props: Partial<MsgPackRequest> = {}): MsgPackRequest => ({
@@ -57,6 +58,20 @@ describe('MessagePack content negotiation', () => {
          expect(isMsgPackRequested(mockRequest({ query: { format: 'msgpack' } }))).toBe(true)
          expect(isMsgPackRequested(mockRequest({ query: { format: ['MsgPack', 'json'] } }))).toBe(true)
          expect(isMsgPackRequested(mockRequest({ query: { format: 'json' } }))).toBe(false)
+      })
+   })
+
+   describe('shouldRespondMsgPack()', () => {
+      it.each([
+         ['no Accept header', {}, true, true],
+         ['a wildcard Accept header', { accept: '*/*' }, true, true],
+         ['an unrelated Accept header', { accept: 'text/plain' }, true, true],
+         ['an explicit JSON Accept header', { accept: 'application/json' }, true, false],
+         ['a +json Accept header', { accept: 'application/problem+json' }, true, false],
+         ['a MessagePack Accept header with a JSON body', { accept: MSGPACK_CONTENT_TYPE }, false, true],
+         ['no Accept header with a JSON body', {}, false, false],
+      ])('handles %s', (_label, headers, isMsgPackBody, expected) => {
+         expect(shouldRespondMsgPack(mockRequest({ headers }), isMsgPackBody)).toBe(expected)
       })
    })
 
@@ -170,6 +185,34 @@ describe('MessagePack content negotiation', () => {
          res.json({ company: { ref: 'companies/c1', label: 'Acme' }, empty: null })
 
          expect(decode(state.sent as Buffer)).toEqual({ company: { ref: 'companies/c1', label: 'Acme' } })
+      })
+
+      it('answers in MessagePack to a MessagePack body sent without Accept header', () => {
+         const req = mockRequest({
+            headers: { 'content-type': MSGPACK_CONTENT_TYPE },
+            body: Buffer.from(encode({ containers: ['c1'] })),
+         })
+         const { res, state } = mockResponse()
+
+         msgPackContentNegotiation()(req, res, () => {})
+         res.send({ containers: [{ guid: 'c1', sortedAs: 0 }] })
+
+         expect(state.headers['content-type']).toBe(MSGPACK_CONTENT_TYPE)
+         expect(decode(state.sent as Buffer)).toEqual({ containers: [{ guid: 'c1', sortedAs: 0 }] })
+      })
+
+      it('answers in JSON to a MessagePack body when JSON is explicitly accepted', () => {
+         const req = mockRequest({
+            headers: { 'content-type': MSGPACK_CONTENT_TYPE, accept: 'application/json' },
+            body: Buffer.from(encode({ containers: ['c1'] })),
+         })
+         const { res, state } = mockResponse()
+         const payload = { containers: [] }
+
+         msgPackContentNegotiation()(req, res, () => {})
+         res.json(payload)
+
+         expect(state.sent).toBe(payload)
       })
 
       it('leaves JSON responses untouched when MessagePack is not requested', () => {

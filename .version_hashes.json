@@ -280,9 +280,9 @@
     "last_published": "2026-09-17T07:18:31.336Z"
   },
   "@quatrain/http": {
-    "version": "1.0.6",
-    "hash": "8Z7qw+xkZ/YZ7GY2LO3rVvzAiDQ=-1923e2f094c41a42a4cacd0d0d94f38f199b4aeab7ccea97bde28d68c2a0af9b",
-    "last_published": "2026-11-23T15:18:03.933Z"
+    "version": "1.0.7-beta.0",
+    "hash": "L3N8Qv4YvhrUQUPSS1to5dKrASg=-1923e2f094c41a42a4cacd0d0d94f38f199b4aeab7ccea97bde28d68c2a0af9b",
+    "last_published": "2026-12-03T10:24:31.532Z"
   },
   "@quatrain/i18n-es": {
     "version": "1.0.7",

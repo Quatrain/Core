@@ -280,9 +280,9 @@
     "last_published": "2026-09-17T07:18:31.336Z"
   },
   "@quatrain/http": {
-    "version": "1.0.7-beta.0",
+    "version": "1.0.7",
     "hash": "L3N8Qv4YvhrUQUPSS1to5dKrASg=-1923e2f094c41a42a4cacd0d0d94f38f199b4aeab7ccea97bde28d68c2a0af9b",
-    "last_published": "2026-12-03T10:24:31.532Z"
+    "last_published": "2026-12-03T12:06:34.756Z"
   },
   "@quatrain/i18n-es": {
     "version": "1.0.7",
@@ -315,9 +315,9 @@
     "last_published": "2026-09-24T10:05:15.474Z"
   },
   "@quatrain/okf": {
-    "version": "1.0.8-beta.0",
+    "version": "1.0.8",
     "hash": "Huicqgg6YQr0dNSsHwogvgnd4D4=-5279dcb8c36eda4769985e5f249225a0155abaacca2edaa2150708054efcc3d3",
-    "last_published": "2026-12-02T13:59:13.308Z"
+    "last_published": "2026-12-03T12:06:56.654Z"
   },
   "@quatrain/state-machine": {
     "version": "1.0.2",

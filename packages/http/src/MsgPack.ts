@@ -66,6 +66,37 @@ export const isMsgPackRequested = (req: MsgPackRequest): boolean => {
 }
 
 /**
+ * Tells whether the `Accept` header explicitly asks for JSON
+ * (`application/json` or any `+json` structured syntax suffix).
+ *
+ * @param req - Incoming request.
+ * @returns `true` when the client explicitly expects a JSON response.
+ */
+const isJsonExplicitlyAccepted = (req: MsgPackRequest): boolean => {
+   const accept = req.headers?.accept
+   const acceptValue = Array.isArray(accept) ? accept.join(',') : accept
+   if (typeof acceptValue !== 'string') {
+      return false
+   }
+   const lower = acceptValue.toLowerCase()
+   return lower.includes('application/json') || lower.includes('+json')
+}
+
+/**
+ * Tells whether the response must be encoded as MessagePack.
+ * MessagePack is used when the client asks for it (`Accept` header or `?format=msgpack`),
+ * or when the request body itself is MessagePack and the client does not explicitly accept JSON:
+ * a client speaking MessagePack (e.g. Unity) expects MessagePack back even if it omits `Accept`.
+ *
+ * @param req - Incoming request.
+ * @param isMsgPackBody - Whether the request body is MessagePack.
+ * @returns `true` when the response must be MessagePack.
+ */
+export const shouldRespondMsgPack = (req: MsgPackRequest, isMsgPackBody: boolean): boolean => {
+   return isMsgPackRequested(req) || (isMsgPackBody && !isJsonExplicitlyAccepted(req))
+}
+
+/**
  * Encodes a value as a MessagePack `Buffer`.
  * The value is first normalized by `normalizeForMsgPack()`: the MessagePack wire contract
  * is owned by `@quatrain/core`, this HTTP layer only negotiates and encodes.
@@ -90,7 +121,8 @@ export type MsgPackMiddleware = (
  * Creates a bidirectional MessagePack content negotiation middleware, framework-agnostic:
  * 1. Decodes MessagePack request bodies into `req.body`. The body must have been read as a raw
  *    `Buffer` beforehand (e.g. `express.raw({ type: MSGPACK_CONTENT_TYPES })`).
- * 2. Encodes `res.json()` / `res.send()` payloads as MessagePack when the client asks for it.
+ * 2. Encodes `res.json()` / `res.send()` payloads as MessagePack when the client asks for it,
+ *    or when the request body is MessagePack and `Accept` does not explicitly ask for JSON.
  *    Strings and buffers passed to `res.send()` are sent untouched.
  *
  * @param options - Wire representation options applied to every response
@@ -123,7 +155,7 @@ const negotiate = (
       }
    }
 
-   if (isMsgPackRequested(req)) {
+   if (shouldRespondMsgPack(req, isMsgPackBody)) {
       const originalJson = res.json.bind(res)
       const originalSend = res.send.bind(res)
 

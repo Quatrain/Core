@@ -3871,6 +3871,7 @@ __metadata:
   resolution: "@quatrain/okf@workspace:packages/okf"
   dependencies:
     "@quatrain/backend": "workspace:*"
+    "@quatrain/core": "workspace:*"
     "@quatrain/log": "workspace:*"
     "@quatrain/storage": "workspace:*"
     "@quatrain/types": "workspace:*"

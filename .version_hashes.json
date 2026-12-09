@@ -115,9 +115,9 @@
     "last_published": "2026-11-18T11:05:59.473Z"
   },
   "@quatrain/ai-gemini": {
-    "version": "1.1.8",
-    "hash": "iSej6q967vEXAN1oqeZWV2biFOw=-cb944e9ec485a3679f20da4b2bea9ae6ed16a69b599e48b4960c08a803b6f534",
-    "last_published": "2026-11-18T11:06:17.298Z"
+    "version": "1.1.9-beta.0",
+    "hash": "iSej6q967vEXAN1oqeZWV2biFOw=-ed6c752b0446959c48c5d9887528a2f2a505c2102e352ef0fadad6eba6e3192f",
+    "last_published": "2026-12-09T17:18:26.605Z"
   },
   "@quatrain/api": {
     "version": "1.1.8",

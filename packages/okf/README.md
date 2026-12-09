@@ -22,6 +22,16 @@ a directory tree of markdown concepts (YAML frontmatter and body), and optionall
 const adapter = new OKFBackendAdapter({ config: { database: '/data/okf', jsonCollections: ['events'] } })
 ```
 
+## Foundation (`Okf`)
+
+`Okf extends Core` is the base class of the OKF packages ([RFC-001](https://git.qtrn.io/quatrain/core/wiki/RFC-001-okf-content)):
+
+- **Adapters:** bundle file systems registered by alias (`Okf.addAdapter` / `Okf.getAdapter`), implementing `BundleFileSystemInterface`. `NodeBundleFileSystem` stores a bundle in a local directory and refuses any path leaving the root (`OkfPathEscapeError`).
+- **Versions:** one module per OKF specification version (`Okf.registerVersion`, `Okf.getVersion`, `Okf.versions`, `Okf.latestVersion`); an unregistered version throws `OkfUnsupportedVersionError`.
+- **Shared helpers:** `Okf.parseActor`, `Okf.datetime`, `Okf.isDatetime`, `Okf.normalizeBundlePath`, `Okf.compareVersions`; logger scope `Okf.logger`.
+
+See `HOWTO.md`, section 4.
+
 ## OKF v0.2 documents
 
 Besides the backend adapter, the package reads and writes concept documents of the

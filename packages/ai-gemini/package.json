@@ -20,7 +20,7 @@
   },
   "author": "Quatrain Développement SAS <developers@quatrain.com>",
   "dependencies": {
-    "@google/genai": "latest",
+    "@google/genai": "^2.18.0",
     "@quatrain/ai": "workspace:*",
     "@quatrain/core": "workspace:*"
   },

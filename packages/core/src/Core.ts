@@ -3,6 +3,7 @@ import {
    DefaultLoggerAdapter,
    Log,
    LogLevel,
+   getEnvLogLevel,
 } from '@quatrain/log'
 import type NodePersist from 'node-persist'
 import type * as ChildProcess from 'node:child_process'
@@ -47,8 +48,8 @@ export class Core {
    static readonly storagePrefix = 'core'
    /** Dictionary holding registered active Quatrain models/components. */
    static readonly classRegistry: { [key: string]: any } = {}
-   /** System-wide base log verbosity. */
-   static readonly logLevel = LogLevel.DEBUG
+   /** System-wide base log verbosity, from the LOGLEVEL environment variable (default: DEBUG). */
+   static readonly logLevel = getEnvLogLevel(LogLevel.DEBUG)
    /** Active logger instance for the Core domain. */
    static readonly logger: AbstractLoggerAdapter = this.addLogger()
 

@@ -315,9 +315,9 @@
     "last_published": "2026-09-24T10:05:15.474Z"
   },
   "@quatrain/okf": {
-    "version": "1.0.8",
-    "hash": "Huicqgg6YQr0dNSsHwogvgnd4D4=-5279dcb8c36eda4769985e5f249225a0155abaacca2edaa2150708054efcc3d3",
-    "last_published": "2026-12-03T12:06:56.654Z"
+    "version": "1.0.9-beta.0",
+    "hash": "XqjnoaglSPfgMNRp8xygZcljKY0=-468d28c9dc928e8acc462a2209103ea65025981bbcf69f9872ca8c0bcdd3dee2",
+    "last_published": "2026-12-09T19:24:54.640Z"
   },
   "@quatrain/state-machine": {
     "version": "1.0.2",

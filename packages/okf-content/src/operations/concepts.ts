@@ -28,7 +28,7 @@ export interface OkfNewConceptInputInterface {
    extra?: Record<string, unknown>
 }
 
-function assertContext(ctx: OkfActionContextInterface): void {
+export function assertContext(ctx: OkfActionContextInterface): void {
    if (!ctx || typeof ctx.by !== 'string' || !ACTOR_RE.test(ctx.by)) {
       throw new Error(
          `An actor is required: <producer>/<version> or <scheme>:<id> (section 7); found '${ctx?.by ?? ''}'`
@@ -39,7 +39,7 @@ function assertContext(ctx: OkfActionContextInterface): void {
    }
 }
 
-async function requireConcept(bundle: OkfBundle, id: string): Promise<OkfConceptInterface> {
+export async function requireConcept(bundle: OkfBundle, id: string): Promise<OkfConceptInterface> {
    const concept = await bundle.get(Okf.normalizeBundlePath(id))
    if (!concept) {
       throw new Error(`Unknown concept '${id}'`)
@@ -52,6 +52,33 @@ function rewrite(bundle: OkfBundle, concept: OkfConceptInterface, findings: OkfF
       changes: [{ path: concept.path, before: concept.text, after: bundle.module.serialize(concept.document) }],
       findings,
    }
+}
+
+/**
+ * Checks a path for a new concept and returns it with `.md`.
+ *
+ * @throws {Error} On a reserved name, a dot-path, an existing path or a case-only
+ *    collision (sections 3 and 6).
+ */
+export async function assertNewConceptPath(bundle: OkfBundle, value: string): Promise<string> {
+   let path = Okf.normalizeBundlePath(value)
+   if (!path.endsWith('.md')) {
+      path = `${path}.md`
+   }
+   if (path.split('/').some((segment) => segment.startsWith('.'))) {
+      throw new Error(`'${path}' is a dot-path, outside the bundle (section 3.2)`)
+   }
+   if (RESERVED.includes(baseName(path).toLowerCase())) {
+      throw new Error(`'${baseName(path)}' is a reserved file name (section 3.1)`)
+   }
+   if (await bundle.fs.exists(path)) {
+      throw new Error(`'${path}' already exists`)
+   }
+   const collision = bundle.files.find((file) => file.toLowerCase() === path.toLowerCase())
+   if (collision) {
+      throw new Error(`'${path}' differs from '${collision}' only by case (section 6)`)
+   }
+   return path
 }
 
 /**
@@ -69,23 +96,7 @@ export async function createConcept(
    if (!input?.type || input.type.trim() === '') {
       throw new Error('A concept needs a non-empty type (section 4.1)')
    }
-   let path = Okf.normalizeBundlePath(input.path)
-   if (!path.endsWith('.md')) {
-      path = `${path}.md`
-   }
-   if (path.split('/').some((segment) => segment.startsWith('.'))) {
-      throw new Error(`'${path}' is a dot-path, outside the bundle (section 3.2)`)
-   }
-   if (RESERVED.includes(baseName(path).toLowerCase())) {
-      throw new Error(`'${baseName(path)}' is a reserved file name (section 3.1)`)
-   }
-   if (await bundle.fs.exists(path)) {
-      throw new Error(`'${path}' already exists`)
-   }
-   const collision = bundle.files.find((file) => file.toLowerCase() === path.toLowerCase())
-   if (collision) {
-      throw new Error(`'${path}' differs from '${collision}' only by case (section 6)`)
-   }
+   const path = await assertNewConceptPath(bundle, input.path)
    const frontmatter: Record<string, unknown> = { type: input.type }
    for (const key of ['title', 'description', 'resource', 'tags', 'sources'] as const) {
       if (input[key] !== undefined) {

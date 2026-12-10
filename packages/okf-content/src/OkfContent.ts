@@ -7,6 +7,8 @@
 import { BundleFileSystemInterface, Okf, OkfFormatError, OkfProfileInterface, parseOkfDocument } from '@quatrain/okf'
 import { OkfBundle } from './bundle/OkfBundle'
 import * as operations from './operations/concepts'
+import * as bundleOperations from './operations/bundleOperations'
+import { OkfConceptFilterInterface } from './bundle/OkfBundle'
 import {
    OkfActionContextInterface,
    OkfContentVersionModuleInterface,
@@ -161,6 +163,26 @@ export class OkfContent extends Okf {
       ctx: OkfActionContextInterface
    ): Promise<OkfPlanInterface> {
       return operations.deprecateConcept(bundle, id, options, ctx)
+   }
+
+   /** Plans a move with a deprecated stub at the old path. See `moveConcept`. */
+   static moveConcept(bundle: OkfBundle, from: string, to: string, ctx: OkfActionContextInterface): Promise<OkfPlanInterface> {
+      return bundleOperations.moveConcept(bundle, from, to, ctx)
+   }
+
+   /** Plans the regeneration of the index files. See `regenerateIndexes`. */
+   static regenerateIndexes(bundle: OkfBundle): Promise<OkfPlanInterface> {
+      return bundleOperations.regenerateIndexes(bundle)
+   }
+
+   /** Summarises concepts: trust, freshness, lifecycle. See `scan`. */
+   static scan(bundle: OkfBundle, filter?: OkfConceptFilterInterface): Promise<bundleOperations.OkfScanRowInterface[]> {
+      return bundleOperations.scan(bundle, filter)
+   }
+
+   /** Plans a sub-bundle from seed concepts. See `compose`. */
+   static compose(bundle: OkfBundle, manifest: bundleOperations.OkfComposeManifestInterface): Promise<OkfPlanInterface> {
+      return bundleOperations.compose(bundle, manifest)
    }
 
    /** Writes a plan, refusing files changed since it was made. */

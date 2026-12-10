@@ -122,6 +122,29 @@ await OkfContent.deprecateConcept(bundle, 'tables/orders', { supersededBy: 'tabl
 - `applyPlan` refuses a plan whose files changed since it was made.
 - Changes keep the original text of v0.3 documents except the keys that changed.
 
+## Move, index, scan and compose
+
+```typescript
+// Move: references are rebased, generated/verified kept, a deprecated stub stays at the old path
+await OkfContent.moveConcept(bundle, 'tables/orders', 'sales/orders', ctx)
+
+// Indexes: every directory holding concepts gets an index.md
+const plan = await OkfContent.regenerateIndexes(bundle)
+plan.changes.length === 0          // indexes are up to date (use it as a CI check)
+
+// Scan: one row per concept
+await OkfContent.scan(bundle, { current: true, now: new Date() })
+// [{ id: 'tables/orders', type: 'Table', title: 'Orders', status: 'stable',
+//    trustTier: 'human-reviewed', stale: false }, …]
+
+// Compose: a new bundle from seed concepts and everything they reach
+const pack = await OkfContent.compose(bundle, { seeds: ['guides/start'], title: 'Onboarding pack' })
+await OkfContent.applyPlan(new NodeBundleFileSystem('/path/to/pack'), pack)
+```
+
+- `regenerateIndexes` keeps the frontmatter, headings, prose and external entries of an existing index. Entries to concepts are rewritten from `title` and `description`, entries to vanished files are removed, and missing children are appended. A new index below the root has no frontmatter.
+- `compose` follows body links and path fields (section 6.4), copies concepts and assets unchanged and writes a root index with `okf_version`, `title`, `description` and `license`. Missing targets are reported as `W115`.
+
 ## Licence
 
 AGPL-3.0-only. Rules ported from the upstream reference validator (Apache-2.0): see `NOTICE`.

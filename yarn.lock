@@ -3827,6 +3827,20 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@quatrain/okf-content@workspace:packages/okf-content":
+  version: 0.0.0-use.local
+  resolution: "@quatrain/okf-content@workspace:packages/okf-content"
+  dependencies:
+    "@quatrain/okf": "workspace:*"
+    "@tsconfig/recommended": "npm:^1.0.1"
+    "@types/jest": "npm:^29.5.12"
+    "@types/node": "npm:^22.10.1"
+    jest: "npm:^29.7.0"
+    ts-jest: "npm:^29.4.6"
+    typescript: "npm:^5.2.2"
+  languageName: unknown
+  linkType: soft
+
 "@quatrain/okf-ingest-catalog@workspace:packages/okf-ingest-catalog":
   version: 0.0.0-use.local
   resolution: "@quatrain/okf-ingest-catalog@workspace:packages/okf-ingest-catalog"
@@ -3866,7 +3880,7 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@quatrain/okf@workspace:packages/okf":
+"@quatrain/okf@workspace:*, @quatrain/okf@workspace:packages/okf":
   version: 0.0.0-use.local
   resolution: "@quatrain/okf@workspace:packages/okf"
   dependencies:

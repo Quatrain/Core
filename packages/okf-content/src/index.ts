@@ -1,5 +1,8 @@
 export * from './types'
 export * from './common/paths'
+export * from './common/MemoryBundleFileSystem'
 export * from './versions/v0_2'
 export * from './versions/v0_3'
+export * from './bundle/OkfBundle'
+export type { OkfNewConceptInputInterface } from './operations/concepts'
 export * from './OkfContent'

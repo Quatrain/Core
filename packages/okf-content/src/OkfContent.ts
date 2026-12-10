@@ -4,8 +4,17 @@
  * @license AGPL-3.0-only
  */
 
-import { BundleFileSystemInterface, Okf, OkfFormatError, parseOkfDocument } from '@quatrain/okf'
-import { OkfContentVersionModuleInterface, OkfDetectedVersionInterface } from './types'
+import { BundleFileSystemInterface, Okf, OkfFormatError, OkfProfileInterface, parseOkfDocument } from '@quatrain/okf'
+import { OkfBundle } from './bundle/OkfBundle'
+import * as operations from './operations/concepts'
+import {
+   OkfActionContextInterface,
+   OkfContentVersionModuleInterface,
+   OkfDetectedVersionInterface,
+   OkfFindingInterface,
+   OkfPlanInterface,
+   OkfValidateOptionsInterface,
+} from './types'
 import { okfV0_2 } from './versions/v0_2'
 import { okfV0_3 } from './versions/v0_3'
 
@@ -65,6 +74,98 @@ export class OkfContent extends Okf {
       const version = typeof declared === 'number' ? declared.toFixed(1) : String(declared)
       OkfContent.module(version)
       return { version, declared: true }
+   }
+
+   /**
+    * Opens a bundle with the module of its version.
+    *
+    * @throws {OkfUnsupportedVersionError} If the declared version is not registered.
+    */
+   static async openBundle(fs: BundleFileSystemInterface): Promise<OkfBundle> {
+      const { version, declared } = await OkfContent.detectVersion(fs)
+      const module = OkfContent.module(version)
+      const files = (await fs.list()).filter((path) => !path.split('/').some((segment) => segment.startsWith('.')))
+      let meta: Record<string, unknown> = {}
+      if (files.includes('index.md')) {
+         try {
+            meta = OkfBundle.metaOf(module.parse(await fs.read('index.md')))
+         } catch (error) {
+            if (!(error instanceof OkfFormatError)) {
+               throw error
+            }
+         }
+      }
+      return new OkfBundle(fs, files, version, declared, module, meta)
+   }
+
+   /**
+    * Checks a bundle: the bundle-level rules of its version module when it has them,
+    * else each concept. Adds `W125` when the bundle does not declare its version.
+    */
+   static async validate(
+      bundle: OkfBundle,
+      options: OkfValidateOptionsInterface & { profile?: OkfProfileInterface } = {}
+   ): Promise<OkfFindingInterface[]> {
+      const findings: OkfFindingInterface[] = []
+      if (!bundle.declared) {
+         const file = bundle.files.includes('index.md') ? 'index.md' : ''
+         findings.push({
+            code: 'W125',
+            level: 'warning',
+            file,
+            message: 'declare the bundle version with okf_version in a bundle-root index.md (section 8.1)',
+         })
+      }
+      if (bundle.module.validateBundle) {
+         return [...findings, ...(await bundle.module.validateBundle(bundle, options.profile, options))]
+      }
+      for (const path of bundle.files) {
+         if (!bundle.isConceptPath(path)) {
+            continue
+         }
+         try {
+            const document = bundle.module.parse(await bundle.fs.read(path))
+            for (const finding of bundle.module.validate(document, options.profile, options)) {
+               findings.push({ ...finding, file: path })
+            }
+         } catch (error) {
+            if (!(error instanceof OkfFormatError)) {
+               throw error
+            }
+            findings.push({ code: 'E900', level: 'error', file: path, message: error.message })
+         }
+      }
+      return findings
+   }
+
+   /** Plans a new concept. See `createConcept`. */
+   static createConcept(bundle: OkfBundle, input: operations.OkfNewConceptInputInterface, ctx: OkfActionContextInterface): Promise<OkfPlanInterface> {
+      return operations.createConcept(bundle, input, ctx)
+   }
+
+   /** Plans a meaningful change record. See `touchConcept`. */
+   static touchConcept(bundle: OkfBundle, id: string, ctx: OkfActionContextInterface): Promise<OkfPlanInterface> {
+      return operations.touchConcept(bundle, id, ctx)
+   }
+
+   /** Plans a verification event. See `verifyConcept`. */
+   static verifyConcept(bundle: OkfBundle, id: string, ctx: OkfActionContextInterface): Promise<OkfPlanInterface> {
+      return operations.verifyConcept(bundle, id, ctx)
+   }
+
+   /** Plans a deprecation. See `deprecateConcept`. */
+   static deprecateConcept(
+      bundle: OkfBundle,
+      id: string,
+      options: { supersededBy?: string },
+      ctx: OkfActionContextInterface
+   ): Promise<OkfPlanInterface> {
+      return operations.deprecateConcept(bundle, id, options, ctx)
+   }
+
+   /** Writes a plan, refusing files changed since it was made. */
+   static applyPlan(fs: BundleFileSystemInterface, plan: OkfPlanInterface): Promise<void> {
+      return operations.applyPlan(fs, plan)
    }
 }
 

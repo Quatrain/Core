@@ -73,6 +73,55 @@ v.renderIndex(sections, { okfVersion: true, rootFrontmatter: existing })
 - Profile findings use `P001` (required key), `P002` (empty value), `P003` (v0.1 form), `P100` (custom rule).
 - The v0.2 module reports its findings as `E900` / `W900`.
 
+## Open a bundle and validate it
+
+```typescript
+import { NodeBundleFileSystem } from '@quatrain/okf'
+import { OkfContent, MemoryBundleFileSystem } from '@quatrain/okf-content'
+
+const bundle = await OkfContent.openBundle(new NodeBundleFileSystem('/path/to/bundle'))
+bundle.version                      // '0.3' (from okf_version), '0.2' when undeclared
+bundle.meta                         // root index frontmatter: title, description, license…
+
+for await (const concept of bundle.concepts({ current: true, unverified: true })) {
+   console.log(concept.id, concept.trustTier())   // 'tables/orders', 'unverified'
+}
+
+const findings = await OkfContent.validate(bundle, { profile, now: new Date() })
+// [{ file: 'tables/index.md', code: 'E004', level: 'error', line: 1, message: '…' }, …]
+```
+
+- v0.3 bundles get the bundle-level checks of the upstream validator: root index (`W125`, `W117`, `W116`),
+  directory indexes (`E004`), logs (`E005`, `E006`, `W118`), non-concept files (`W120`), unreadable
+  frontmatter (`E002`, `E007`), path fields (`W116`) and body links (`W115`), then each concept.
+- A bundle that does not declare `okf_version` gets `W125`.
+- `MemoryBundleFileSystem` holds a bundle in memory (tests, browsers, previews).
+
+## Change concepts with plans
+
+Every operation returns a plan `{ changes, findings }`; nothing is written until `applyPlan`.
+The actor and the clock are always given, never guessed.
+
+```typescript
+const ctx = { by: 'agent/model-1', now: new Date() }
+
+const plan = await OkfContent.createConcept(bundle,
+   { path: 'metrics/revenue', type: 'Metric', title: 'Revenue', description: 'Recognized revenue.' }, ctx)
+plan.changes   // [{ path: 'metrics/revenue.md', before: null, after: '---\ntype: Metric\n…' }]
+await OkfContent.applyPlan(bundle.fs, plan)
+
+await OkfContent.touchConcept(bundle, 'metrics/revenue', ctx)          // new generated: { by, at }
+await OkfContent.verifyConcept(bundle, 'metrics/revenue', { by: 'human:ada', now: new Date() })
+await OkfContent.deprecateConcept(bundle, 'tables/orders', { supersededBy: 'tables/sales' }, ctx)
+```
+
+- `createConcept` refuses reserved names, dot-paths, existing paths and case-only collisions.
+- `touchConcept` reports `I204` when the change makes earlier verifications stop being current.
+- `verifyConcept` refuses the actor that generated the content.
+- `deprecateConcept` writes `superseded_by` in root form (`/tables/sales.md`) and keeps `generated`.
+- `applyPlan` refuses a plan whose files changed since it was made.
+- Changes keep the original text of v0.3 documents except the keys that changed.
+
 ## Licence
 
 AGPL-3.0-only. Rules ported from the upstream reference validator (Apache-2.0): see `NOTICE`.

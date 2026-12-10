@@ -17,7 +17,7 @@
     "url": "git+https://git.qtrn.io/quatrain/core.git",
     "directory": "packages/okf-content"
   },
-  "author": "Quatrain D\u00e9veloppement SAS <developers@quatrain.com>",
+  "author": "Quatrain Développement SAS <developers@quatrain.com>",
   "license": "AGPL-3.0-only",
   "devDependencies": {
     "@tsconfig/recommended": "^1.0.1",
@@ -28,6 +28,7 @@
     "typescript": "^5.2.2"
   },
   "dependencies": {
+    "@noble/hashes": "^1.8.0",
     "@quatrain/okf": "workspace:*",
     "yaml": "^2.4.0"
   },

@@ -164,7 +164,7 @@ x-quatrain-content-hash: sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822c
 
 ```typescript
 await OkfContent.validate(bundle, { strict: true, profile: { contentHash: { producer: 'acme', required: true } } })
-contentHash('\nBody.\n')       // 'sha256:…', pure TypeScript: same result in Node and browsers
+contentHash('\nBody.\n')       // 'sha256:…', via @noble/hashes: same result in Node and browsers
 ```
 
 The `core okf` command options (`--strict`, producer) come with the CLI.

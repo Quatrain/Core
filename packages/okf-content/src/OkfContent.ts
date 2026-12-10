@@ -8,6 +8,7 @@ import { BundleFileSystemInterface, Okf, OkfFormatError, OkfProfileInterface, pa
 import { OkfBundle } from './bundle/OkfBundle'
 import * as operations from './operations/concepts'
 import * as bundleOperations from './operations/bundleOperations'
+import { checkContentHash, OkfContentProfileInterface } from './hash/contentHash'
 import { OkfConceptFilterInterface } from './bundle/OkfBundle'
 import {
    OkfActionContextInterface,
@@ -102,9 +103,24 @@ export class OkfContent extends Okf {
 
    /**
     * Checks a bundle: the bundle-level rules of its version module when it has them,
-    * else each concept. Adds `W125` when the bundle does not declare its version.
+    * else each concept, then the content hash of each concept (`X001`-`X003`, RFC-001
+    * §16). Adds `W125` when the bundle does not declare its version.
     */
    static async validate(
+      bundle: OkfBundle,
+      options: OkfValidateOptionsInterface & { profile?: OkfContentProfileInterface; strict?: boolean } = {}
+   ): Promise<OkfFindingInterface[]> {
+      const findings = await OkfContent.validateFormat(bundle, options)
+      for await (const concept of bundle.concepts()) {
+         for (const finding of checkContentHash(concept.document, { ...options.profile?.contentHash, strict: options.strict })) {
+            findings.push({ ...finding, file: concept.path })
+         }
+      }
+      return findings
+   }
+
+   /** Format checks only (specification and profile), without the content checks. */
+   protected static async validateFormat(
       bundle: OkfBundle,
       options: OkfValidateOptionsInterface & { profile?: OkfProfileInterface } = {}
    ): Promise<OkfFindingInterface[]> {

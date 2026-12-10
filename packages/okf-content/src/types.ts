@@ -121,6 +121,11 @@ export interface OkfActionContextInterface {
    /** Actor (section 7): `<producer>/<version>` or `<scheme>:<id>`. */
    by: string
    now: Date
+   /**
+    * Content hash written by operations that write a body (RFC-001 §16): on by default
+    * with producer `quatrain`; `false` turns it off.
+    */
+   contentHash?: { producer?: string } | false
 }
 
 /** Read access to a bundle, as version modules need it for bundle-level checks. */

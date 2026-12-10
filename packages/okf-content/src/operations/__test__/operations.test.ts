@@ -146,7 +146,7 @@ describe('content operations (plan / apply)', () => {
       const plan = await OkfContent.createConcept(
          bundle,
          { path: 'metrics/revenue', type: 'Metric', title: 'Revenue', description: 'Recognized revenue.', tags: ['finance'] },
-         ctx
+         { ...ctx, contentHash: false }
       )
       expect(plan.changes).toEqual([
          {

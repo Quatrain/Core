@@ -145,6 +145,30 @@ await OkfContent.applyPlan(new NodeBundleFileSystem('/path/to/pack'), pack)
 - `regenerateIndexes` keeps the frontmatter, headings, prose and external entries of an existing index. Entries to concepts are rewritten from `title` and `description`, entries to vanished files are removed, and missing children are appended. A new index below the root has no frontmatter.
 - `compose` follows body links and path fields (section 6.4), copies concepts and assets unchanged and writes a root index with `okf_version`, `title`, `description` and `license`. Missing targets are reported as `W115`.
 
+## Content hash
+
+Every concept written by the operations carries a hash of its Markdown body
+(RFC-001 §16), ready for a later signature:
+
+```yaml
+x-quatrain-content-hash: sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+```
+
+- Only the body is hashed, with `CRLF`/`CR` turned into `LF`. The frontmatter is not, so recording a verification never changes the hash.
+- `createConcept`, `touchConcept` and `moveConcept` (moved concept and stub) write it. Turn it off with `contentHash: false` in the action context, or change the producer with `contentHash: { producer: 'acme' }` (`x-acme-content-hash`).
+- `verifyConcept` refuses a concept whose hash does not match its body: record the change with `touchConcept` first.
+- `OkfContent.validate` checks it:
+  - `X001`: the hash does not match. It is a warning, or an error with `strict: true` or a profile with `contentHash.required`.
+  - `X002`: the value is malformed or uses an unknown algorithm.
+  - `X003`: the hash is missing. Reported only when the profile has `contentHash.required`.
+
+```typescript
+await OkfContent.validate(bundle, { strict: true, profile: { contentHash: { producer: 'acme', required: true } } })
+contentHash('\nBody.\n')       // 'sha256:…', pure TypeScript: same result in Node and browsers
+```
+
+The `core okf` command options (`--strict`, producer) come with the CLI.
+
 ## Licence
 
 AGPL-3.0-only. Rules ported from the upstream reference validator (Apache-2.0): see `NOTICE`.

@@ -4,11 +4,12 @@
  * @license AGPL-3.0-only
  */
 
-import { BundleFileSystemInterface, Okf, OkfFrontmatterInterface } from '@quatrain/okf'
+import { BundleFileSystemInterface, Okf, OkfDocumentInterface, OkfFrontmatterInterface } from '@quatrain/okf'
 import { OkfBundle, OkfConceptInterface, baseName } from '../bundle/OkfBundle'
 import { asList, isMapping } from '../common/values'
 import { OkfActionContextInterface, OkfFindingInterface, OkfPlanInterface } from '../types'
 import { ACTOR_RE } from '../versions/v0_3/rules'
+import { contentHashMatches, contentHashKey, setContentHash } from '../hash/contentHash'
 
 const RESERVED = ['index.md', 'log.md']
 
@@ -45,6 +46,13 @@ export async function requireConcept(bundle: OkfBundle, id: string): Promise<Okf
       throw new Error(`Unknown concept '${id}'`)
    }
    return concept
+}
+
+/** Writes the content hash when the context asks for it (default on). */
+export function applyContentHash(document: OkfDocumentInterface, ctx: OkfActionContextInterface): void {
+   if (ctx.contentHash !== false) {
+      setContentHash(document, ctx.contentHash?.producer)
+   }
 }
 
 function rewrite(bundle: OkfBundle, concept: OkfConceptInterface, findings: OkfFindingInterface[] = []): OkfPlanInterface {
@@ -105,10 +113,9 @@ export async function createConcept(
    }
    Object.assign(frontmatter, input.extra ?? {})
    frontmatter.generated = { by: ctx.by, at: Okf.datetime(ctx.now) }
-   const after = bundle.module.serialize({
-      frontmatter: frontmatter as OkfFrontmatterInterface,
-      body: input.body ?? '',
-   })
+   const document: OkfDocumentInterface = { frontmatter: frontmatter as OkfFrontmatterInterface, body: input.body ?? '' }
+   applyContentHash(document, ctx)
+   const after = bundle.module.serialize(document)
    return { changes: [{ path, before: null, after }], findings: [] }
 }
 
@@ -125,6 +132,7 @@ export async function touchConcept(
    const concept = await requireConcept(bundle, id)
    const before = concept.trustTier()
    concept.document.frontmatter.generated = { by: ctx.by, at: Okf.datetime(ctx.now) }
+   applyContentHash(concept.document, ctx)
    const after = bundle.module.trustTier(concept.document.frontmatter)
    const findings: OkfFindingInterface[] = []
    if (before !== 'unverified' && after === 'unverified') {
@@ -154,6 +162,12 @@ export async function verifyConcept(
    const frontmatter = concept.document.frontmatter
    if (isMapping(frontmatter.generated) && frontmatter.generated.by === ctx.by) {
       throw new Error(`'${ctx.by}' generated '${concept.id}' and cannot verify its own content`)
+   }
+   const producer = ctx.contentHash ? ctx.contentHash.producer : undefined
+   if (contentHashMatches(concept.document, producer) === false) {
+      throw new Error(
+         `The content hash of '${concept.id}' (${contentHashKey(producer)}) does not match its body: record the change with touch, then verify`
+      )
    }
    frontmatter.verified = [
       ...(asList(frontmatter.verified) as Required<{ by: string; at: string }>[]),

@@ -1,3 +1,5 @@
 export * from './types'
+export * from './common/paths'
 export * from './versions/v0_2'
+export * from './versions/v0_3'
 export * from './OkfContent'

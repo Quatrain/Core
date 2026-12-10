@@ -13,6 +13,7 @@ import {
    validateOkfDocument,
 } from '@quatrain/okf'
 import { OkfContentVersionModuleInterface } from '../../types'
+import { resolveBundleValue } from '../../common/paths'
 
 /**
  * OKF v0.2, pinned to upstream commit `56e30af` (last v0.2 state of the specification).
@@ -30,7 +31,14 @@ const v0_2: OkfContentVersionModuleInterface = {
    isConceptFile: (fileName: string) => isOkfConceptFile(fileName),
    parse: (text: string) => parseOkfDocument(text),
    serialize: (document) => serializeOkfDocument(document),
-   validate: (document, profile) => validateOkfDocument(document, profile),
+   validate: (document, profile) =>
+      validateOkfDocument(document, profile).map((issue) => ({
+         code: issue.severity === 'error' ? 'E900' : 'W900',
+         level: issue.severity,
+         message: issue.message,
+         key: issue.key,
+      })),
+   resolvePath: (_fromFile, value) => resolveBundleValue('', value),
    trustTier: (frontmatter) => okfTrustTier(frontmatter),
    renderIndex: (sections, options) =>
       renderOkfIndex(sections, {

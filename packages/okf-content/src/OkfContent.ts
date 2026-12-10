@@ -7,12 +7,13 @@
 import { BundleFileSystemInterface, Okf, OkfFormatError, parseOkfDocument } from '@quatrain/okf'
 import { OkfContentVersionModuleInterface, OkfDetectedVersionInterface } from './types'
 import { okfV0_2 } from './versions/v0_2'
+import { okfV0_3 } from './versions/v0_3'
 
 /** Version assumed when a bundle does not declare one (upstream §12.1 tolerance). */
 export const OKF_DEFAULT_VERSION = '0.2'
 
 /** Version modules shipped with this package, registered on load. */
-export const OKF_BUILT_IN_VERSIONS: readonly OkfContentVersionModuleInterface[] = [okfV0_2]
+export const OKF_BUILT_IN_VERSIONS: readonly OkfContentVersionModuleInterface[] = [okfV0_2, okfV0_3]
 
 /**
  * Versioned OKF content: detects the version of a bundle and gives its module.

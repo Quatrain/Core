@@ -8,11 +8,50 @@ import type {
    OkfFrontmatterInterface,
    OkfIndexOptionsInterface,
    OkfIndexSectionInterface,
-   OkfIssueInterface,
    OkfProfileInterface,
    OkfTrustTierType,
    OkfVersionModuleInterface,
 } from '@quatrain/okf'
+
+/** Severity of a finding, as the upstream validator reports it. */
+export type OkfFindingLevelType = 'error' | 'warning' | 'info'
+
+/**
+ * A problem found in a document.
+ *
+ * Codes follow the upstream validator of the version (`E0xx` errors, `W1xx` warnings,
+ * `I2xx` information). `P0xx` codes come from the profile, `E9xx`/`W9xx` from rules
+ * that exist only in a version without an upstream validator.
+ */
+export interface OkfFindingInterface {
+   code: string
+   level: OkfFindingLevelType
+   message: string
+   /** Frontmatter key concerned, with a dotted path for nested values. */
+   key?: string
+   /** 1-based line in the file, when known. */
+   line?: number
+}
+
+/** Options of a validation. */
+export interface OkfValidateOptionsInterface {
+   /** Instant used for freshness checks (`stale_after`); default: now. */
+   now?: Date
+}
+
+/** Where a link target or a path field value leads (section 6 of v0.3). */
+export type OkfResolvedPathType =
+   | { kind: 'bundle'; path: string }
+   | { kind: 'external' }
+
+/** Index rendering options of a content module. */
+export interface OkfContentIndexOptionsInterface extends OkfIndexOptionsInterface {
+   /**
+    * Existing frontmatter of the bundle-root index. Versions that define bundle metadata
+    * keep it (v0.3 section 8.1); `okfVersion` overrides its `okf_version`.
+    */
+   rootFrontmatter?: Record<string, unknown>
+}
 
 /**
  * What one OKF specification version provides to the content operations.
@@ -21,7 +60,7 @@ import type {
  * (`Okf.registerVersion`). A released module is frozen: a fix touches only that module.
  */
 export interface OkfContentVersionModuleInterface extends OkfVersionModuleInterface {
-   /** Tells whether a file name holds a concept (markdown, not a reserved name). */
+   /** Tells whether a file name holds a concept (markdown, not reserved, not a dot-file). */
    isConceptFile(fileName: string): boolean
    /**
     * Reads a concept document.
@@ -32,11 +71,22 @@ export interface OkfContentVersionModuleInterface extends OkfVersionModuleInterf
    /** Writes a concept document. */
    serialize(document: OkfDocumentInterface): string
    /** Checks a concept against the specification of this version, then the profile. */
-   validate(document: OkfDocumentInterface, profile?: OkfProfileInterface): OkfIssueInterface[]
+   validate(
+      document: OkfDocumentInterface,
+      profile?: OkfProfileInterface,
+      options?: OkfValidateOptionsInterface
+   ): OkfFindingInterface[]
    /** Trust tier of a concept under the rules of this version. */
    trustTier(frontmatter: Pick<OkfFrontmatterInterface, 'verified' | 'generated'>, now?: Date): OkfTrustTierType
+   /**
+    * Resolves a link target or path field value written in a file.
+    *
+    * @param fromFile - Bundle path of the file holding the value.
+    * @param value - The value as written.
+    */
+   resolvePath(fromFile: string, value: string): OkfResolvedPathType
    /** Renders an index file; `okfVersion: true` writes this module's version (root index only). */
-   renderIndex(sections: OkfIndexSectionInterface[], options?: OkfIndexOptionsInterface): string
+   renderIndex(sections: OkfIndexSectionInterface[], options?: OkfContentIndexOptionsInterface): string
 }
 
 /** Version of a bundle, and whether its root index declares it. */

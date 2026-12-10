@@ -3838,6 +3838,7 @@ __metadata:
     jest: "npm:^29.7.0"
     ts-jest: "npm:^29.4.6"
     typescript: "npm:^5.2.2"
+    yaml: "npm:^2.4.0"
   languageName: unknown
   linkType: soft
 

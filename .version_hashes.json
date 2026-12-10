@@ -473,5 +473,10 @@
     "version": "1.0.0",
     "hash": "dtUY/obveDct4A1lR7a8r/UpWN0=-c251f21d6d99c3a21cece0aee09295c515b2dbc1af030a91d692aa3ffcd46021",
     "last_published": "2026-11-18T11:07:09.433Z"
+  },
+  "@quatrain/okf-content": {
+    "version": "0.1.0-beta.1",
+    "hash": "0yhMG7V8Ip7oCG2XejcRPGM7cU8=-6e1b8c3dd3820ca915399c3bb8c9a4c30010f092370509ac93fb9e699be3669d",
+    "last_published": "2026-12-10T10:39:45.535Z"
   }
 }

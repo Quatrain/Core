@@ -22,7 +22,7 @@ import {
    Sorting,
 } from '@quatrain/backend'
 import { randomUUID } from 'node:crypto'
-import { Pool, PoolClient, PoolConfig, types } from 'pg'
+import { Pool, PoolClient, PoolConfig, QueryResult, types } from 'pg'
 
 // PostgreSQL type OIDs for timestamp types
 const TIMESTAMP_OID = 1114 // timestamp without time zone
@@ -63,6 +63,12 @@ const PG_UNIQUE_VIOLATION = '23505'
 
 /** Shape of the property names accepted where they become SQL identifiers. */
 const SQL_IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+/** One dedicated connection, valid only inside the `withSession` callback. */
+export interface PostgresSessionInterface {
+   /** Runs a statement on the pinned connection. */
+   query(sql: string, params?: any[]): Promise<QueryResult>
+}
 
 /**
  * Backend adapter implementation for PostgreSQL databases.
@@ -174,6 +180,60 @@ export class PostgresAdapter extends AbstractBackendAdapter {
     */
    async rawQuery(sql: string, params?: any[]): Promise<any> {
       return this._query(sql, params)
+   }
+
+   /**
+    * Runs a unit of work on one dedicated PostgreSQL connection.
+    * Applies `config.sessionSettings` once for the whole session, passes a
+    * session handle to `fn`, and cleans the connection (`ROLLBACK`,
+    * `DISCARD ALL`) before returning it to the pool.
+    *
+    * @param fn - Callback receiving the pinned session handle.
+    * @returns A promise resolving to the callback's return value.
+    * @throws {BackendError} If a session setting name is invalid or the session handle is used after `fn` finishes.
+    */
+   async withSession<T>(fn: (session: PostgresSessionInterface) => Promise<T>): Promise<T> {
+      const connection = await this._connect()
+      let closed = false
+
+      try {
+         const settings = this._sessionSettings()
+         if (settings) {
+            const placeholders = settings.map((_, i) => `set_config($${i * 2 + 1}, $${i * 2 + 2}, false)`)
+            await connection.query(`SELECT ${placeholders.join(', ')}`, settings.flat())
+         }
+      } catch (err) {
+         connection.release(true)
+         throw err
+      }
+
+      const session: PostgresSessionInterface = {
+         query: async (sql: string, params?: any[]): Promise<QueryResult> => {
+            if (closed) {
+               throw new BackendError('[PGA] Cannot run query: session is closed')
+            }
+            const actualParams = params ?? []
+            return await connection.query(sql, actualParams)
+         },
+      }
+
+      let broken = false
+      try {
+         return await fn(session)
+      } finally {
+         closed = true
+         try {
+            await connection.query('ROLLBACK')
+            await connection.query('DISCARD ALL')
+         } catch {
+            broken = true
+         }
+         if (broken) {
+            connection.release(true)
+         } else {
+            connection.release()
+         }
+      }
    }
 
    /**

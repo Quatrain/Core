@@ -50,7 +50,12 @@ const count = await adapter.withSession(async (session) => {
 ```
 
 - If `config.sessionSettings` is configured, its settings are applied once at session start.
+- Session settings are a snapshot taken at session start; a query rejects if the provider's result changes during the session (open a new session per owner).
 - After the callback finishes (whether it resolves or throws), the adapter runs `ROLLBACK` and `DISCARD ALL` before returning the connection to the pool (or destroys the connection if cleanup fails).
+- `DISCARD ALL` at the end releases session advisory locks, so an abandoned lock never stays in the pool.
+- Await every `session.query`: a query not awaited before the callback returns can race the cleanup.
+- Nested `withSession` calls take another pool connection: with a small `max`, nesting can exhaust the pool until acquisition times out.
+- A connection error during the session marks it broken; the connection is destroyed, never returned to the pool.
 - Calling `session.query` after the callback has settled rejects with a `BackendError`.
 
 ## Row isolation (multi-tenant data)

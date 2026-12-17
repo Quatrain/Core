@@ -2575,6 +2575,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@noble/hashes@npm:^1.8.0":
+  version: 1.8.2
+  resolution: "@noble/hashes@npm:1.8.2"
+  checksum: 10c0/4031b072e48cc552a676eacc11a353a929b86860a988cbb88b6f72804a2c8efcf607f02a4e7991e5af6ad7d387f067c87f7174c8cce3a0346e82f1d7c22e5a2a
+  languageName: node
+  linkType: hard
+
 "@nodable/entities@npm:^2.1.0":
   version: 2.1.0
   resolution: "@nodable/entities@npm:2.1.0"
@@ -3246,6 +3253,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@quatrain/backend-migrations@workspace:packages/backend-migrations"
   dependencies:
+    "@noble/hashes": "npm:^1.8.0"
     "@quatrain/backend": "workspace:*"
     "@quatrain/core": "workspace:*"
     typescript: "npm:^5.2.2"

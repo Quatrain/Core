@@ -11,6 +11,7 @@
     "dist/"
   ],
   "dependencies": {
+    "@noble/hashes": "^1.8.0",
     "@quatrain/backend": "workspace:*",
     "@quatrain/core": "workspace:*",
     "umzug": "^3.8.0"

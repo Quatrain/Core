@@ -20,9 +20,9 @@
     "last_published": "2026-09-24T10:05:08.198Z"
   },
   "@quatrain/backend-postgres": {
-    "version": "1.2.14",
-    "hash": "rxayn4J05quKKpG5Wathv0vaeVE=-9417789fa2df52fb01c1c827f66af1a64999eb7e03a4a2efa8b035625a1d7646",
-    "last_published": "2026-11-18T11:06:26.677Z"
+    "version": "1.2.15-beta.0",
+    "hash": "k2W1gns7+5p4uaYUtSDrqSCj7W8=-9417789fa2df52fb01c1c827f66af1a64999eb7e03a4a2efa8b035625a1d7646",
+    "last_published": "2026-12-17T14:45:26.830Z"
   },
   "@quatrain/backend-sqlite": {
     "version": "1.1.11",

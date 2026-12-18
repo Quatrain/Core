@@ -135,9 +135,9 @@
     "last_published": "2026-07-19T14:46:35.236Z"
   },
   "@quatrain/app": {
-    "version": "1.1.24",
-    "hash": "7AhfG7wGZVyKdTyAV6Zz8Xgam7A=-79ddbc50e793edbbc6bfe33d5dab6b0a6cd9ffa4a314026cef8e9d15534e8806",
-    "last_published": "2026-11-19T10:38:59.203Z"
+    "version": "1.1.25-beta.0",
+    "hash": "QTIWtdc9etQKcjb7OEdPu8T7h50=-79ddbc50e793edbbc6bfe33d5dab6b0a6cd9ffa4a314026cef8e9d15534e8806",
+    "last_published": "2026-12-18T08:53:39.152Z"
   },
   "@quatrain/auth-oidc": {
     "version": "1.1.5",

@@ -5,11 +5,12 @@
  */
 
 import { BundleFileSystemInterface, Okf, OkfFormatError, OkfProfileInterface, parseOkfDocument } from '@quatrain/okf'
+import { isMap, isPair, isScalar, parseDocument } from 'yaml'
 import { baseName, OkfBundle, OkfConceptFilterInterface } from './bundle/OkfBundle'
 import * as operations from './operations/concepts'
 import * as bundleOperations from './operations/bundleOperations'
 import { conversionChain } from './conversions'
-import { checkContentHash, OkfContentProfileInterface } from './hash/contentHash'
+import { checkContentHash, contentHash, contentHashKey, OkfContentProfileInterface } from './hash/contentHash'
 import {
    OkfActionContextInterface,
    OkfContentVersionModuleInterface,
@@ -28,6 +29,85 @@ export const OKF_DEFAULT_VERSION = '0.2'
 
 /** Version modules shipped with this package, registered on load. */
 export const OKF_BUILT_IN_VERSIONS: readonly OkfContentVersionModuleInterface[] = [okfV0_2, okfV0_3]
+
+function lineEnd(text: string, from: number): number {
+   const index = text.indexOf('\n', from)
+   return index < 0 ? text.length : index + 1
+}
+
+function spliceContentHash(text: string, hashKey: string, hashValue: string): string {
+   const bom = text.startsWith('\ufeff') ? '\ufeff' : ''
+   const content = text.slice(bom.length)
+   const firstEnd = lineEnd(content, 0)
+   const firstLine = content.slice(0, firstEnd).replace(/\r?\n$/, '')
+   if (firstLine !== '---' || (firstEnd === content.length && !content.endsWith('\n'))) {
+      return text
+   }
+   const eol = content.slice(firstEnd - 2, firstEnd) === '\r\n' ? '\r\n' : '\n'
+   let closeStart = -1
+   let cursor = firstEnd
+   while (cursor < content.length) {
+      const end = lineEnd(content, cursor)
+      if (content.slice(cursor, end).replace(/\r?\n$/, '') === '---') {
+         closeStart = cursor
+         break
+      }
+      cursor = end
+   }
+   if (closeStart < 0) {
+      return text
+   }
+
+   const block = content.slice(firstEnd, closeStart)
+   const parsed = parseDocument(block, {
+      version: '1.2',
+      schema: 'core',
+      uniqueKeys: true,
+      prettyErrors: false,
+   })
+   if (parsed.errors.length > 0) {
+      return text
+   }
+   if (parsed.contents !== null && (!isMap(parsed.contents) || parsed.contents.flow)) {
+      return text
+   }
+
+   if (isMap(parsed.contents)) {
+      for (const item of parsed.contents.items) {
+         if (isPair(item) && isScalar(item.key) && String(item.key.value) === hashKey) {
+            if (!isScalar(item.value) || !item.value.range) {
+               return text
+            }
+            const style = item.value.type
+            if (style !== 'PLAIN' && style !== 'QUOTE_SINGLE' && style !== 'QUOTE_DOUBLE') {
+               return text
+            }
+            const start = item.value.range[0]
+            let end = item.value.range[1]
+            const raw = block.slice(start, end)
+            if (/[\r\n]/.test(raw)) {
+               return text
+            }
+            if (style === 'PLAIN') {
+               while (end > start && (block[end - 1] === ' ' || block[end - 1] === '\t')) {
+                  end -= 1
+               }
+            }
+            const replacement =
+               style === 'QUOTE_DOUBLE'
+                  ? `"${hashValue}"`
+                  : style === 'QUOTE_SINGLE'
+                    ? `'${hashValue}'`
+                    : hashValue
+            const nextBlock = block.slice(0, start) + replacement + block.slice(end)
+            return bom + content.slice(0, firstEnd) + nextBlock + content.slice(closeStart)
+         }
+      }
+   }
+
+   const prefix = block !== '' && !block.endsWith('\n') ? `${block}${eol}` : block
+   return `${bom}${content.slice(0, firstEnd)}${prefix}${hashKey}: ${hashValue}${eol}${content.slice(closeStart)}`
+}
 
 /**
  * Versioned OKF content: detects the version of a bundle and gives its module.
@@ -262,6 +342,7 @@ export class OkfContent extends Okf {
       }
 
       if (ctx.contentHash !== false) {
+         const hashKey = contentHashKey(ctx.contentHash?.producer)
          for (const [path, text] of files.entries()) {
             if (text === originals.get(path) || !targetModule.isConceptFile(baseName(path))) {
                continue
@@ -271,8 +352,7 @@ export class OkfContent extends Okf {
                if (typeof document.frontmatter.type !== 'string' || document.frontmatter.type.trim() === '') {
                   continue
                }
-               operations.applyContentHash(document, ctx)
-               files.set(path, targetModule.serialize(document))
+               files.set(path, spliceContentHash(text, hashKey, contentHash(document.body)))
             } catch (error) {
                if (!(error instanceof OkfFormatError)) {
                   throw error

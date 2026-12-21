@@ -5,10 +5,10 @@
  */
 
 import { OkfDocumentInterface, OkfFormatError } from '@quatrain/okf'
-import { isMap, parseDocument, stringify } from 'yaml'
+import { isMap, isPair, isScalar, isSeq, parseDocument } from 'yaml'
 import { baseName } from '../bundle/OkfBundle'
 import { bundleDirname, resolveBundleValue } from '../common/paths'
-import { isBlank, isMapping } from '../common/values'
+import { isBlank } from '../common/values'
 import { pathFieldValues } from '../operations/references'
 import {
    OkfActionContextInterface,
@@ -29,19 +29,50 @@ const REF_DEF_RE =
    /^(\ufeff? {0,3}\[(?!\^)[^\]]+\]:\s*<?)([^>\s]+)(>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\r?)$/
 const BULLET_RE = /^(\s*[*-]\s+)\[((?:\\.|[^\]\\])*)\]\(([^)\s]+)\)(.*)$/
 const UNSAFE_TRAILING_RE = /[[\]()`]/
+const YAML_PLAIN_UNSAFE_START_RE = /^[-?:,\[\]{}#&*!|>'"%@`]/
+const YAML_CORE_SPECIAL_RE =
+   /^(?:null|Null|NULL|~|true|True|TRUE|false|False|FALSE|\.nan|\.NaN|\.NAN|[+-]?(?:\.inf|\.Inf|\.INF)|[+-]?(?:0x[0-9a-fA-F]+|0o[0-7]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))$/
 const MALFORMED_FRONTMATTER_MESSAGE =
    'frontmatter cannot be parsed: file left unchanged, fix it and convert again'
 const UNSAFE_PARENT_ENTRY_MESSAGE =
    'the parent index entry has content the converter would overwrite; move the title and description by hand'
 const DUPLICATE_PARENT_ENTRY_MESSAGE =
    'several parent index entries point to this directory; merge them by hand'
+const UNUPDATABLE_ROOT_MESSAGE =
+   'okf_version could not be updated; set it to "0.3" by hand and convert again'
 
 type ParentIndexUpdateResultType = 'ok' | 'malformed' | 'unsafe' | 'duplicate'
+type SingleLineScalarStyleType = 'PLAIN' | 'QUOTE_SINGLE' | 'QUOTE_DOUBLE'
 
 type PathRewriteResultType =
    | { status: 'ok'; value: string; changed: boolean }
    | { status: 'unresolved'; value: string }
    | { status: 'escapes'; value: string }
+   | { status: 'ambiguous'; value: string; dirPath: string; rootPath: string }
+
+interface FrontmatterPartsInterface {
+   bom: string
+   eol: string
+   openLine: string
+   blockStart: number
+   block: string
+   closeStart: number
+   closeLine: string
+   bodyStart: number
+   body: string
+}
+
+interface LocatedScalarInterface {
+   start: number
+   end: number
+   style: SingleLineScalarStyleType
+}
+
+interface TextSpliceInterface {
+   start: number
+   end: number
+   replacement: string
+}
 
 function addDirectoryPrefixes(dirs: Set<string>, filePath: string): void {
    let slash = filePath.lastIndexOf('/')
@@ -99,6 +130,41 @@ function collectMalformedFrontmatter(
    return malformed
 }
 
+function lineEnd(text: string, from: number): number {
+   const index = text.indexOf('\n', from)
+   return index < 0 ? text.length : index + 1
+}
+
+function splitExactFrontmatter(text: string): FrontmatterPartsInterface | undefined {
+   const bom = text.startsWith('\ufeff') ? '\ufeff' : ''
+   const content = text.slice(bom.length)
+   const firstEnd = lineEnd(content, 0)
+   const firstLine = content.slice(0, firstEnd).replace(/\r?\n$/, '')
+   if (firstLine !== '---' || (firstEnd === content.length && !content.endsWith('\n'))) {
+      return undefined
+   }
+   const eol = content.slice(firstEnd - 2, firstEnd) === '\r\n' ? '\r\n' : '\n'
+   let cursor = firstEnd
+   while (cursor < content.length) {
+      const end = lineEnd(content, cursor)
+      if (content.slice(cursor, end).replace(/\r?\n$/, '') === '---') {
+         return {
+            bom,
+            eol,
+            openLine: content.slice(0, firstEnd),
+            blockStart: bom.length + firstEnd,
+            block: content.slice(firstEnd, cursor),
+            closeStart: bom.length + cursor,
+            closeLine: content.slice(cursor, end),
+            bodyStart: bom.length + end,
+            body: content.slice(end),
+         }
+      }
+      cursor = end
+   }
+   return undefined
+}
+
 function splitFrontmatter(text: string): [string, string] {
    if (!FRONTMATTER_START_RE.test(text)) {
       return ['', text]
@@ -128,6 +194,170 @@ function encodePath(path: string): string {
       .replace(/\?/g, '%3F')
 }
 
+function isSafePlainYamlString(value: string): boolean {
+   if (value === '' || /[\r\n]/.test(value)) {
+      return false
+   }
+   if (/^[ \t]|[ \t]$/.test(value)) {
+      return false
+   }
+   if (YAML_PLAIN_UNSAFE_START_RE.test(value)) {
+      return false
+   }
+   if (/[ \t]#/.test(value) || /:(?:[ \t]|$)/.test(value)) {
+      return false
+   }
+   if (YAML_CORE_SPECIAL_RE.test(value)) {
+      return false
+   }
+   return true
+}
+
+function formatInsertedScalar(value: string): string {
+   return isSafePlainYamlString(value) ? value : JSON.stringify(value)
+}
+
+function formatScalarReplacement(
+   value: string,
+   style: SingleLineScalarStyleType,
+   allowFallbackToQuoted: boolean
+): string | undefined {
+   if (style === 'QUOTE_DOUBLE') {
+      return JSON.stringify(value)
+   }
+   if (style === 'QUOTE_SINGLE') {
+      if (/[\r\n]/.test(value)) {
+         return undefined
+      }
+      return `'${value.replace(/'/g, "''")}'`
+   }
+   if (isSafePlainYamlString(value)) {
+      return value
+   }
+   if (allowFallbackToQuoted) {
+      return JSON.stringify(value)
+   }
+   return undefined
+}
+
+function applySplices(text: string, edits: TextSpliceInterface[]): string | undefined {
+   const sorted = [...edits].sort((a, b) => b.start - a.start)
+   for (let i = 0; i + 1 < sorted.length; i += 1) {
+      if (sorted[i + 1].end > sorted[i].start) {
+         return undefined
+      }
+   }
+   let out = text
+   for (const edit of sorted) {
+      out = out.slice(0, edit.start) + edit.replacement + out.slice(edit.end)
+   }
+   return out
+}
+
+function findMapPair(map: { items: unknown[] }, keyName: string): { key: unknown; value: unknown } | undefined {
+   for (const item of map.items) {
+      if (isPair(item) && isScalar(item.key) && String(item.key.value) === keyName) {
+         return item
+      }
+   }
+   return undefined
+}
+
+function locateSingleLineScalar(block: string, node: unknown): LocatedScalarInterface | undefined {
+   if (!isScalar(node) || !node.range) {
+      return undefined
+   }
+   if (node.type !== 'PLAIN' && node.type !== 'QUOTE_SINGLE' && node.type !== 'QUOTE_DOUBLE') {
+      return undefined
+   }
+   const start = node.range[0]
+   let end = node.range[1]
+   const raw = block.slice(start, end)
+   if (/[\r\n]/.test(raw)) {
+      return undefined
+   }
+   if (node.type === 'QUOTE_DOUBLE' && (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"'))) {
+      return undefined
+   }
+   if (node.type === 'QUOTE_SINGLE' && (raw.length < 2 || !raw.startsWith("'") || !raw.endsWith("'"))) {
+      return undefined
+   }
+   if (node.type === 'PLAIN') {
+      while (end > start && (block[end - 1] === ' ' || block[end - 1] === '\t')) {
+         end -= 1
+      }
+   }
+   return { start, end, style: node.type }
+}
+
+/**
+ * Locates the exact single-line YAML scalar span for a concept path field inside a block mapping.
+ * Returns `undefined` for flow mappings, multi-line scalars, or any structure that cannot be
+ * spliced unambiguously in place.
+ *
+ * @param block - Raw YAML frontmatter block between fences.
+ * @param field - Dotted/indexed path field name (e.g. `resource`, `sources[0].resource`).
+ * @param expectedValue - Parsed string value expected at that field.
+ * @returns Located scalar span and quoting style, or `undefined`.
+ */
+function locatePathFieldScalar(
+   block: string,
+   field: string,
+   expectedValue: string
+): LocatedScalarInterface | undefined {
+   const parsed = parseDocument(block, {
+      version: '1.2',
+      schema: 'core',
+      uniqueKeys: true,
+      prettyErrors: false,
+   })
+   if (parsed.errors.length > 0 || !isMap(parsed.contents) || parsed.contents.flow) {
+      return undefined
+   }
+   const rootMap = parsed.contents
+   let targetNode: unknown
+
+   if (field === 'resource' || field === 'superseded_by' || field === 'computation') {
+      targetNode = findMapPair(rootMap, field)?.value
+   } else if (field === 'executor.resource' || field === 'attester.resource') {
+      const parentKey = field.slice(0, field.indexOf('.'))
+      const parentVal = findMapPair(rootMap, parentKey)?.value
+      if (!isMap(parentVal) || parentVal.flow) {
+         return undefined
+      }
+      targetNode = findMapPair(parentVal, 'resource')?.value
+   } else {
+      const sourceMatch = /^sources\[(\d+)\]\.resource$/.exec(field)
+      if (!sourceMatch) {
+         return undefined
+      }
+      const index = Number.parseInt(sourceMatch[1], 10)
+      const sourcesVal = findMapPair(rootMap, 'sources')?.value
+      if (isSeq(sourcesVal)) {
+         if (sourcesVal.flow) {
+            return undefined
+         }
+         const entry = sourcesVal.items[index]
+         if (!isMap(entry) || entry.flow) {
+            return undefined
+         }
+         targetNode = findMapPair(entry, 'resource')?.value
+      } else if (index === 0 && isMap(sourcesVal)) {
+         if (sourcesVal.flow) {
+            return undefined
+         }
+         targetNode = findMapPair(sourcesVal, 'resource')?.value
+      } else {
+         return undefined
+      }
+   }
+
+   if (!isScalar(targetNode) || targetNode.value !== expectedValue) {
+      return undefined
+   }
+   return locateSingleLineScalar(block, targetNode)
+}
+
 function rewritePathValue(
    files: Map<string, string>,
    dirs: Set<string>,
@@ -148,6 +378,19 @@ function rewritePathValue(
       return { status: 'escapes', value }
    }
    if (existsInBundle(files, dirs, fromDir.path)) {
+      const fromRoot = resolveBundleValue('', value)
+      if (
+         fromRoot.kind === 'bundle' &&
+         fromRoot.path !== fromDir.path &&
+         existsInBundle(files, dirs, fromRoot.path)
+      ) {
+         return {
+            status: 'ambiguous',
+            value,
+            dirPath: fromDir.path,
+            rootPath: fromRoot.path,
+         }
+      }
       return { status: 'ok', value, changed: false }
    }
    const fromRoot = resolveBundleValue('', value)
@@ -160,32 +403,6 @@ function rewritePathValue(
       return { status: 'ok', value: rewritten, changed: rewritten !== value }
    }
    return { status: 'unresolved', value }
-}
-
-function setPathField(meta: Record<string, unknown>, field: string, value: string): void {
-   if (field === 'resource' || field === 'superseded_by' || field === 'computation') {
-      meta[field] = value
-      return
-   }
-   if (field === 'executor.resource' || field === 'attester.resource') {
-      const parent = field.slice(0, field.indexOf('.'))
-      const mapping = meta[parent]
-      if (isMapping(mapping)) {
-         meta[parent] = { ...mapping, resource: value }
-      }
-      return
-   }
-   const sourceMatch = /^sources\[(\d+)\]\.resource$/.exec(field)
-   if (sourceMatch) {
-      const index = Number(sourceMatch[1])
-      if (Array.isArray(meta.sources)) {
-         meta.sources = meta.sources.map((entry, idx) =>
-            idx === index && isMapping(entry) ? { ...entry, resource: value } : entry
-         )
-      } else if (index === 0 && isMapping(meta.sources)) {
-         meta.sources = { ...meta.sources, resource: value }
-      }
-   }
 }
 
 /**
@@ -233,8 +450,8 @@ function* proseLineOffsets(body: string): Generator<number> {
 
 /**
  * Splits a prose line into alternating literal prose and CommonMark inline code spans.
- * An opening run of N backticks closes at the next run of exactly N backticks; an unclosed
- * run stays literal prose.
+ * An opening run of N backticks closes at the next run of exactly N backticks; shorter or
+ * longer runs inside do not close it, and an unclosed run stays literal prose.
  *
  * @param line - Single line of markdown prose.
  * @returns Ordered segments tagged as code or prose.
@@ -303,60 +520,6 @@ function rewriteLineLinks(line: string, rewrite: (target: string) => string): st
       .join('')
 }
 
-/**
- * Checks whether a frontmatter header block uses a top-level YAML flow mapping.
- *
- * @param head - Raw frontmatter header including opening and closing fences.
- * @returns True when the top-level YAML node is a flow mapping.
- */
-function isFlowFrontmatter(head: string): boolean {
-   const firstNewline = head.indexOf('\n')
-   if (firstNewline < 0) {
-      return false
-   }
-   const withoutOpen = head.slice(firstNewline + 1)
-   const lines = withoutOpen.split('\n')
-   const closingIndex = lines.findIndex((line) => FRONTMATTER_END_RE.test(line))
-   if (closingIndex < 0) {
-      return false
-   }
-   const yamlBody = lines.slice(0, closingIndex).join('\n')
-   const parsed = parseDocument(yamlBody, { version: '1.2', schema: 'core', prettyErrors: false })
-   return isMap(parsed.contents) && Boolean(parsed.contents.flow)
-}
-
-/**
- * Serializes a changed concept while preserving unchanged frontmatter bytes, BOM, EOL,
- * top-level flow mappings, and null keys.
- *
- * @param originalText - Original concept file text.
- * @param document - Parsed concept document with updated frontmatter.
- * @param nextBody - Updated markdown body.
- * @param frontmatterChanged - Whether any frontmatter path field changed.
- * @returns Serialized concept file text.
- */
-function serializeConceptChange(
-   originalText: string,
-   document: OkfDocumentInterface,
-   nextBody: string,
-   frontmatterChanged: boolean
-): string {
-   const head = originalText.slice(0, originalText.length - document.body.length)
-   if (!frontmatterChanged) {
-      return head + nextBody
-   }
-   const meta = document.frontmatter as Record<string, unknown>
-   const hasNull = Object.values(meta).some((value) => value === null)
-   if (!isFlowFrontmatter(head) && !hasNull) {
-      document.body = nextBody
-      return okfV0_3.serialize(document)
-   }
-   const bom = originalText.startsWith('\ufeff') ? '\ufeff' : ''
-   const eol = head.includes('\r\n') ? '\r\n' : '\n'
-   const yamlBlock = stringify(meta, { lineWidth: 0 }).replace(/\n/g, eol)
-   return `${bom}---${eol}${yamlBlock}---${eol}${nextBody}`
-}
-
 function rewriteBodyLinks(
    body: string,
    bodyLine: number,
@@ -387,6 +550,16 @@ function rewriteBodyLinks(
             file,
             line,
             message: `link target '${target}' resolves neither from '${dir || '.'}' nor from the bundle root`,
+         })
+         return target
+      }
+      if (resolution.status === 'ambiguous') {
+         findings.push({
+            code: 'C012',
+            level: 'warning',
+            file,
+            line,
+            message: `${target} is ambiguous: it points to ${resolution.dirPath} under v0.3 and to ${resolution.rootPath} under v0.2; choose one by hand`,
          })
          return target
       }
@@ -430,8 +603,10 @@ function rewritePaths(
             }
          }
          if (document) {
-            const meta = document.frontmatter as Record<string, unknown>
-            let frontmatterChanged = false
+            const parts = splitExactFrontmatter(text)
+            const fmEdits: TextSpliceInterface[] = []
+            let unrewritableField = false
+
             for (const [field, value] of pathFieldValues(document)) {
                const resolution = rewritePathValue(files, dirs, dir, value)
                if (resolution.status === 'escapes') {
@@ -450,18 +625,69 @@ function rewritePaths(
                      key: field,
                      message: `${field} '${value}' resolves neither from '${dir || '.'}' nor from the bundle root`,
                   })
+               } else if (resolution.status === 'ambiguous') {
+                  findings.push({
+                     code: 'C012',
+                     level: 'warning',
+                     file,
+                     key: field,
+                     message: `${value} is ambiguous: it points to ${resolution.dirPath} under v0.3 and to ${resolution.rootPath} under v0.2; choose one by hand`,
+                  })
                } else if (resolution.changed) {
-                  setPathField(meta, field, resolution.value)
-                  frontmatterChanged = true
+                  const located = parts ? locatePathFieldScalar(parts.block, field, value) : undefined
+                  const replacement = located
+                     ? formatScalarReplacement(resolution.value, located.style, false)
+                     : undefined
+                  if (!located || replacement === undefined) {
+                     findings.push({
+                        code: 'C013',
+                        level: 'warning',
+                        file,
+                        key: field,
+                        message: `path field ${field} could not be rewritten in place; fix it by hand`,
+                     })
+                     unrewritableField = true
+                  } else {
+                     fmEdits.push({
+                        start: located.start,
+                        end: located.end,
+                        replacement,
+                     })
+                  }
                }
             }
+
+            if (unrewritableField) {
+               continue
+            }
+
+            let nextBlock = parts ? parts.block : ''
+            if (fmEdits.length > 0 && parts) {
+               const spliced = applySplices(parts.block, fmEdits)
+               if (spliced === undefined) {
+                  findings.push({
+                     code: 'C013',
+                     level: 'warning',
+                     file,
+                     message: 'path field could not be rewritten in place; fix it by hand',
+                  })
+                  continue
+               }
+               nextBlock = spliced
+            }
+
             const bodyLine = bodyLineOf(document) ?? 1
             const bodyResult = rewriteBodyLinks(document.body, bodyLine, file, dir, files, dirs, findings)
-            if (frontmatterChanged || bodyResult.changed) {
-               files.set(
-                  file,
-                  serializeConceptChange(text, document, bodyResult.body, frontmatterChanged)
-               )
+            if (fmEdits.length > 0 || bodyResult.changed) {
+               if (parts) {
+                  files.set(
+                     file,
+                     parts.bom + parts.openLine + nextBlock + parts.closeLine + bodyResult.body
+                  )
+               } else {
+                  const head = text.slice(0, text.length - document.body.length)
+                  files.set(file, head + bodyResult.body)
+               }
             }
             continue
          }
@@ -549,7 +775,7 @@ function isSafeParentBullet(
 function updateParentIndexEntry(
    files: Map<string, string>,
    dirs: Set<string>,
-   malformed: Set<string>,
+   blockedParents: Set<string>,
    subIndexFile: string,
    title: string | undefined,
    description: string | undefined
@@ -558,7 +784,7 @@ function updateParentIndexEntry(
    const parentDir = bundleDirname(dir)
    const dirName = baseName(dir)
    const parentIndex = parentDir === '' ? 'index.md' : `${parentDir}/index.md`
-   if (malformed.has(parentIndex)) {
+   if (blockedParents.has(parentIndex)) {
       return 'malformed'
    }
    const descSuffix = description ? ` - ${normalizeInlineText(description)}` : ''
@@ -571,6 +797,7 @@ function updateParentIndexEntry(
    }
 
    const parentText = files.get(parentIndex)!
+   const parentEol = parentText.includes('\r\n') ? '\r\n' : '\n'
    const [parentHead, parentBody] = splitFrontmatter(parentText)
    const lines = parentBody.split('\n')
    const matches: {
@@ -616,10 +843,12 @@ function updateParentIndexEntry(
    let nextBody = lines.join('\n')
    if (!updated) {
       if (nextBody === '') {
-         const sep = parentHead !== '' && !parentHead.endsWith('\n') ? '\n' : ''
-         nextBody = `${sep}${newBullet}\n`
+         const sep = parentHead !== '' && !parentHead.endsWith('\n') ? parentEol : ''
+         nextBody = `${sep}${newBullet}${parentEol}`
+      } else if (nextBody.endsWith('\n')) {
+         nextBody = `${nextBody}${newBullet}${parentEol}`
       } else {
-         nextBody = `${nextBody.replace(/\n*$/, '\n')}${newBullet}\n`
+         nextBody = `${nextBody}${parentEol}${newBullet}${parentEol}`
       }
    }
    files.set(parentIndex, parentHead + nextBody)
@@ -630,6 +859,7 @@ function cleanSubdirectoryIndexes(
    files: Map<string, string>,
    dirs: Set<string>,
    malformed: Set<string>,
+   blockedParents: Set<string>,
    findings: OkfFindingInterface[]
 ): void {
    for (const file of [...files.keys()].sort()) {
@@ -672,7 +902,14 @@ function cleanSubdirectoryIndexes(
             : undefined
 
       if (title !== undefined || description !== undefined) {
-         const parentResult = updateParentIndexEntry(files, dirs, malformed, file, title, description)
+         const parentResult = updateParentIndexEntry(
+            files,
+            dirs,
+            blockedParents,
+            file,
+            title,
+            description
+         )
          if (parentResult === 'malformed') {
             continue
          }
@@ -730,6 +967,108 @@ function cleanLogs(
    }
 }
 
+function spliceRootFrontmatter(
+   current: string,
+   options: OkfConvertOptionsInterface
+): { ok: true; text: string; findings: OkfFindingInterface[] } | { ok: false } {
+   const parts = splitExactFrontmatter(current)
+   if (!parts) {
+      return { ok: false }
+   }
+   const parsed = parseDocument(parts.block, {
+      version: '1.2',
+      schema: 'core',
+      uniqueKeys: true,
+      prettyErrors: false,
+   })
+   if (parsed.errors.length > 0) {
+      return { ok: false }
+   }
+   if (parsed.contents !== null && (!isMap(parsed.contents) || parsed.contents.flow)) {
+      return { ok: false }
+   }
+
+   const rootMap = isMap(parsed.contents) ? parsed.contents : undefined
+   const edits: TextSpliceInterface[] = []
+   const insertBeforeClose: string[] = []
+   const findings: OkfFindingInterface[] = []
+
+   const versionPair = rootMap ? findMapPair(rootMap, 'okf_version') : undefined
+   if (versionPair) {
+      const located = locateSingleLineScalar(parts.block, versionPair.value)
+      if (!located) {
+         return { ok: false }
+      }
+      const replacement = located.style === 'QUOTE_SINGLE' ? "'0.3'" : '"0.3"'
+      if (parts.block.slice(located.start, located.end) !== replacement) {
+         edits.push({ start: located.start, end: located.end, replacement })
+      }
+   } else {
+      edits.push({ start: 0, end: 0, replacement: `okf_version: "0.3"${parts.eol}` })
+   }
+
+   const existingData = (parsed.toJS() ?? {}) as Record<string, unknown>
+   for (const key of ['title', 'description', 'license'] as const) {
+      const override = options.root?.[key]
+      const pair = rootMap ? findMapPair(rootMap, key) : undefined
+      if (override !== undefined && override !== '') {
+         if (pair) {
+            const located = locateSingleLineScalar(parts.block, pair.value)
+            if (!located) {
+               return { ok: false }
+            }
+            if (!isScalar(pair.value) || pair.value.value !== override) {
+               const replacement = formatScalarReplacement(override, located.style, true)
+               if (replacement === undefined) {
+                  return { ok: false }
+               }
+               edits.push({ start: located.start, end: located.end, replacement })
+            }
+         } else {
+            insertBeforeClose.push(`${key}: ${formatInsertedScalar(override)}${parts.eol}`)
+         }
+      } else if (isBlank(existingData[key])) {
+         findings.push({
+            code: 'C004',
+            level: 'warning',
+            file: 'index.md',
+            key,
+            message: `root index.md is missing '${key}'; provide options.root.${key} or add it by hand (section 8.1)`,
+         })
+      }
+   }
+
+   let nextBlock = applySplices(parts.block, edits)
+   if (nextBlock === undefined) {
+      return { ok: false }
+   }
+   if (insertBeforeClose.length > 0) {
+      if (nextBlock !== '' && !nextBlock.endsWith('\n')) {
+         nextBlock += parts.eol
+      }
+      nextBlock += insertBeforeClose.join('')
+   }
+   return {
+      ok: true,
+      text: parts.bom + parts.openLine + nextBlock + parts.closeLine + parts.body,
+      findings,
+   }
+}
+
+function canUpdateRootIndex(
+   current: string | undefined,
+   options: OkfConvertOptionsInterface,
+   malformed: Set<string>
+): boolean {
+   if (malformed.has('index.md')) {
+      return false
+   }
+   if (current === undefined || !FRONTMATTER_START_RE.test(current)) {
+      return true
+   }
+   return spliceRootFrontmatter(current, options).ok
+}
+
 function updateRootIndex(
    files: Map<string, string>,
    dirs: Set<string>,
@@ -741,52 +1080,65 @@ function updateRootIndex(
       return
    }
    const current = files.get('index.md')
-   let existing: Record<string, unknown> = {}
-   let body: string
+
    if (current === undefined) {
-      body = '\n# Contents\n'
-   } else {
-      const [head, rest] = splitFrontmatter(current)
-      if (head !== '') {
-         try {
-            existing = okfV0_3.parse(current).frontmatter as Record<string, unknown>
-         } catch (error) {
-            if (!(error instanceof OkfFormatError)) {
-               throw error
-            }
+      const fmLines = ['okf_version: "0.3"']
+      for (const key of ['title', 'description', 'license'] as const) {
+         const value = options.root?.[key]
+         if (value !== undefined && value !== '') {
+            fmLines.push(`${key}: ${formatInsertedScalar(value)}`)
+         } else {
+            findings.push({
+               code: 'C004',
+               level: 'warning',
+               file: 'index.md',
+               key,
+               message: `root index.md is missing '${key}'; provide options.root.${key} or add it by hand (section 8.1)`,
+            })
          }
-         body = rest
-      } else {
-         body = rest === '' || rest.startsWith('\n') || rest.startsWith('\r\n') ? rest : `\n${rest}`
       }
+      files.set('index.md', `---\n${fmLines.join('\n')}\n---\n\n# Contents\n`)
+      addDirectoryPrefixes(dirs, 'index.md')
+      return
    }
 
-   const restMeta: Record<string, unknown> = {}
-   for (const [key, value] of Object.entries(existing)) {
-      if (key !== 'okf_version') {
-         restMeta[key] = value
+   if (!FRONTMATTER_START_RE.test(current)) {
+      const bom = current.startsWith('\ufeff') ? '\ufeff' : ''
+      const eol = current.includes('\r\n') ? '\r\n' : '\n'
+      const rest = current.slice(bom.length)
+      const fmLines = ['okf_version: "0.3"']
+      for (const key of ['title', 'description', 'license'] as const) {
+         const value = options.root?.[key]
+         if (value !== undefined && value !== '') {
+            fmLines.push(`${key}: ${formatInsertedScalar(value)}`)
+         } else {
+            findings.push({
+               code: 'C004',
+               level: 'warning',
+               file: 'index.md',
+               key,
+               message: `root index.md is missing '${key}'; provide options.root.${key} or add it by hand (section 8.1)`,
+            })
+         }
       }
-   }
-   for (const key of ['title', 'description', 'license'] as const) {
-      const value = options.root?.[key]
-      if (value !== undefined && value !== '') {
-         restMeta[key] = value
-      }
-   }
-   for (const key of ['title', 'description', 'license'] as const) {
-      if (isBlank(restMeta[key])) {
-         findings.push({
-            code: 'C004',
-            level: 'warning',
-            file: 'index.md',
-            key,
-            message: `root index.md is missing '${key}'; provide options.root.${key} or add it by hand (section 8.1)`,
-         })
-      }
+      const sep = rest === '' || rest.startsWith('\n') || rest.startsWith('\r\n') ? '' : eol
+      files.set('index.md', `${bom}---${eol}${fmLines.join(eol)}${eol}---${eol}${sep}${rest}`)
+      addDirectoryPrefixes(dirs, 'index.md')
+      return
    }
 
-   const extraYaml = Object.keys(restMeta).length > 0 ? stringify(restMeta, { lineWidth: 0 }) : ''
-   files.set('index.md', `---\nokf_version: "0.3"\n${extraYaml}---\n${body}`)
+   const result = spliceRootFrontmatter(current, options)
+   if (!result.ok) {
+      findings.push({
+         code: 'C010',
+         level: 'error',
+         file: 'index.md',
+         message: UNUPDATABLE_ROOT_MESSAGE,
+      })
+      return
+   }
+   findings.push(...result.findings)
+   files.set('index.md', result.text)
    addDirectoryPrefixes(dirs, 'index.md')
 }
 
@@ -802,9 +1154,13 @@ export const v0_2ToV0_3: OkfConversionInterface = {
       const findings: OkfFindingInterface[] = []
       const dirs = buildDirectorySet(files)
       const malformed = collectMalformedFrontmatter(files, findings)
+      const blockedParents = new Set(malformed)
+      if (!malformed.has('index.md') && !canUpdateRootIndex(files.get('index.md'), options, malformed)) {
+         blockedParents.add('index.md')
+      }
       rewritePaths(files, dirs, malformed, findings)
       checkVerifications(files, malformed, findings)
-      cleanSubdirectoryIndexes(files, dirs, malformed, findings)
+      cleanSubdirectoryIndexes(files, dirs, malformed, blockedParents, findings)
       cleanLogs(files, malformed, findings)
       updateRootIndex(files, dirs, options, malformed, findings)
       return findings

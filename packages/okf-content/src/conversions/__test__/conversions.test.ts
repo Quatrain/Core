@@ -1377,7 +1377,7 @@ describe('round 5 (TASK-134)', () => {
       expect(rootAfter).toContain('* [tables](tables/)\n* [Tables](tables/index.md)\n')
    })
 
-   it('preserves all frontmatter keys when rewriting a path field in a top-level flow mapping', async () => {
+   it('reports C013 and leaves the whole file unchanged for a path field in a top-level flow mapping', async () => {
       const files: Record<string, string> = {
          'index.md': '# Contents\n',
          'references/orders.sql': 'SELECT 1;\n',
@@ -1397,16 +1397,15 @@ describe('round 5 (TASK-134)', () => {
          CTX
       )
 
-      const targetFs = new MemoryBundleFileSystem(files)
-      await OkfContent.applyPlan(targetFs, plan)
-
-      const ordersAfter = await targetFs.read('tables/orders.md')
-      const parsed = okfV0_3.parse(ordersAfter)
-      expect(parsed.frontmatter.type).toBe('Table')
-      expect(parsed.frontmatter.title).toBe('Orders')
-      expect((parsed.frontmatter as Record<string, unknown>)['x-acme-rank']).toBe(7)
-      expect(parsed.frontmatter.resource).toBe('/references/orders.sql')
-      expect(parsed.body).toBe('\nOrders body.\n')
+      expect(plan.changes.find((c) => c.path === 'tables/orders.md')).toBeUndefined()
+      const c013 = plan.findings.filter((f) => f.code === 'C013')
+      expect(c013.length).toBe(1)
+      expect(c013[0].level).toBe('warning')
+      expect(c013[0].file).toBe('tables/orders.md')
+      expect(c013[0].key).toBe('resource')
+      expect(c013[0].message).toBe(
+         'path field resource could not be rewritten in place; fix it by hand'
+      )
    })
 
    it('preserves null frontmatter keys when rewriting body links in a concept', async () => {
@@ -1449,5 +1448,266 @@ describe('round 5 (TASK-134)', () => {
       expect('x-acme-empty' in (parsed.frontmatter as Record<string, unknown>)).toBe(true)
       expect((parsed.frontmatter as Record<string, unknown>)['x-acme-empty']).toBeNull()
       expect(parsed.body).toContain('[doc](/tables/doc.md)')
+   })
+})
+
+describe('round 6 (TASK-135b)', () => {
+   it('splices path-field scalars in place preserving quotes, comments, escaped keys, nulls, and unrelated nested fields', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'references/orders.sql': 'SELECT 1;\n',
+         'references/src.sql': 'SELECT 2;\n',
+         'tables/orders.md': [
+            '---',
+            '# header comment',
+            'type: Table',
+            'title: "Orders" # keep title comment',
+            'resource: \'references/orders.sql\' # keep resource comment',
+            'sources:',
+            '  - title: Source',
+            '    resource: references/src.sql # plain scalar comment',
+            '"x-acme-\\"quoted\\"": "value"',
+            'x-acme-empty: null',
+            'x-acme-nested:',
+            '  resource: references/orders.sql',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Body text.',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Acme docs.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      const change = plan.changes.find((c) => c.path === 'tables/orders.md')
+      expect(change).toBeDefined()
+      expect(change!.after).toBe(
+         [
+            '---',
+            '# header comment',
+            'type: Table',
+            'title: "Orders" # keep title comment',
+            'resource: \'/references/orders.sql\' # keep resource comment',
+            'sources:',
+            '  - title: Source',
+            '    resource: /references/src.sql # plain scalar comment',
+            '"x-acme-\\"quoted\\"": "value"',
+            'x-acme-empty: null',
+            'x-acme-nested:',
+            '  resource: references/orders.sql',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Body text.',
+            '',
+         ].join('\n')
+      )
+   })
+
+   it('reports C013 and leaves the whole file unchanged on a multi-line or nested-flow path field', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'references/orders.sql': 'SELECT 1;\n',
+         'tables/multiline.md': [
+            '---',
+            'type: Table',
+            'title: Multiline',
+            'resource: |-',
+            '  references/orders.sql',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'See [sql](references/orders.sql).',
+            '',
+         ].join('\n'),
+         'tables/nested-flow.md': [
+            '---',
+            'type: Table',
+            'title: Nested Flow',
+            'executor: { resource: "references/orders.sql" }',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'See [sql](references/orders.sql).',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Acme docs.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      expect(plan.changes.find((c) => c.path === 'tables/multiline.md')).toBeUndefined()
+      expect(plan.changes.find((c) => c.path === 'tables/nested-flow.md')).toBeUndefined()
+      const c013 = plan.findings.filter((f) => f.code === 'C013')
+      expect(c013.length).toBe(2)
+      expect(c013.find((f) => f.file === 'tables/multiline.md')?.message).toBe(
+         'path field resource could not be rewritten in place; fix it by hand'
+      )
+      expect(c013.find((f) => f.file === 'tables/nested-flow.md')?.message).toBe(
+         'path field executor.resource could not be rewritten in place; fix it by hand'
+      )
+   })
+
+   it('splices root index.md in place preserving comments, quoting style, and custom keys, and reports C010 on flow root', async () => {
+      const blockFiles: Record<string, string> = {
+         'index.md': [
+            '---',
+            '# root comment',
+            'okf_version: \'0.2\' # version note',
+            'title: "Old Title" # title note',
+            'x-acme-custom: 42',
+            '---',
+            '',
+            '# Contents',
+            '',
+         ].join('\n'),
+      }
+      const blockPlan = await OkfContent.convert(
+         new MemoryBundleFileSystem(blockFiles),
+         { to: '0.3', root: { title: 'New Title', description: 'Added desc.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+      expect(blockPlan.findings).toEqual([])
+      const blockChange = blockPlan.changes.find((c) => c.path === 'index.md')
+      expect(blockChange?.after).toBe(
+         [
+            '---',
+            '# root comment',
+            'okf_version: \'0.3\' # version note',
+            'title: "New Title" # title note',
+            'x-acme-custom: 42',
+            'description: Added desc.',
+            'license: CC-BY-4.0',
+            '---',
+            '',
+            '# Contents',
+            '',
+         ].join('\n')
+      )
+
+      const flowFiles: Record<string, string> = {
+         'index.md': '---\n{ okf_version: "0.2", title: "Acme" }\n---\n\n# Contents\n',
+      }
+      const flowPlan = await OkfContent.convert(
+         new MemoryBundleFileSystem(flowFiles),
+         { to: '0.3', root: { title: 'Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+      expect(flowPlan.changes.find((c) => c.path === 'index.md')).toBeUndefined()
+      const c010 = flowPlan.findings.filter((f) => f.code === 'C010')
+      expect(c010.length).toBe(1)
+      expect(c010[0].level).toBe('error')
+      expect(c010[0].file).toBe('index.md')
+   })
+
+   it('splices content hash without re-serialising comments or existing hash line formatting', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'references/orders.sql': 'SELECT 1;\n',
+         'tables/orders.md': [
+            '---',
+            '# keep comment',
+            'type: Table',
+            'title: "Orders"',
+            'x-acme-empty: null',
+            'x-quatrain-content-hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000" # hash note',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'See [sql](references/orders.sql).',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+         CTX_WITH_HASH
+      )
+
+      const after = plan.changes.find((c) => c.path === 'tables/orders.md')?.after
+      expect(after).toBeDefined()
+      expect(after).toContain('# keep comment\n')
+      expect(after).toContain('x-acme-empty: null\n')
+      expect(after).toMatch(
+         /x-quatrain-content-hash: "sha256:[0-9a-f]{64}" # hash note\n/
+      )
+      const parsed = okfV0_3.parse(after!)
+      expect(checkContentHash(parsed, { strict: true })).toEqual([])
+   })
+
+   it('reports C012 and keeps ambiguous targets that exist both from the file directory and from the root', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'shared.md': '---\ntype: Note\ntitle: Root\ngenerated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }\n---\n\nRoot.\n',
+         'tables/shared.md': '---\ntype: Note\ntitle: Local\ngenerated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }\n---\n\nLocal.\n',
+         'tables/orders.md': [
+            '---',
+            'type: Table',
+            'title: Orders',
+            'resource: shared.md',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'See [shared](shared.md#top).',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      expect(plan.changes.find((c) => c.path === 'tables/orders.md')).toBeUndefined()
+      const c012 = plan.findings.filter((f) => f.code === 'C012')
+      expect(c012.length).toBe(2)
+      expect(c012.every((f) => f.level === 'warning' && f.file === 'tables/orders.md')).toBe(true)
+      expect(c012.find((f) => f.key === 'resource')?.message).toBe(
+         'shared.md is ambiguous: it points to tables/shared.md under v0.3 and to shared.md under v0.2; choose one by hand'
+      )
+      expect(c012.find((f) => f.line !== undefined)?.message).toBe(
+         'shared.md#top is ambiguous: it points to tables/shared.md under v0.3 and to shared.md under v0.2; choose one by hand'
+      )
+   })
+
+   it('preserves links inside 1-to-5-backtick code spans containing shorter runs', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'tables/doc.md': '---\ntype: Doc\ntitle: Doc\ngenerated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }\n---\n\nDoc.\n',
+         'guides/spans.md': [
+            '---',
+            'type: Guide',
+            'title: Spans',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Two: ``a`[no](tables/doc.md)`b`` and [yes](tables/doc.md).',
+            'Three: ```x``[no](tables/doc.md)``y``` and [yes2](tables/doc.md).',
+            'Five: `````p````[no](tables/doc.md)`q````` and [yes3](tables/doc.md).',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      const after = plan.changes.find((c) => c.path === 'guides/spans.md')?.after
+      expect(after).toBeDefined()
+      expect(after).toContain('Two: ``a`[no](tables/doc.md)`b`` and [yes](/tables/doc.md).')
+      expect(after).toContain('Three: ```x``[no](tables/doc.md)``y``` and [yes2](/tables/doc.md).')
+      expect(after).toContain('Five: `````p````[no](tables/doc.md)`q````` and [yes3](/tables/doc.md).')
    })
 })

@@ -192,6 +192,7 @@ await OkfContent.applyPlan(fs, plan)
   - frontmatter leaves sub-directory `index.md` files (its title and description move to the parent index entry, `C003`) and `log.md` files (`C005`);
   - the root `index.md` gets `okf_version: "0.3"`; existing `title`, `description` and `license` are kept, values passed in `root` replace them, and each one still missing is reported (`C004`). Nothing is invented.
 - Concepts changed by the conversion get a new content hash (unless `contentHash: false`).
+- `applyPlan` refuses a plan that contains `C006` findings without writing any file.
 - Converting again gives an empty plan.
 
 | Code | Level | Meaning |
@@ -203,6 +204,7 @@ await OkfContent.applyPlan(fs, plan)
 | C005 | info | `log.md` frontmatter removed |
 | C006 | error | frontmatter cannot be parsed: file left unchanged, fix it and convert again |
 | C007 | warning | path or link escapes the bundle: fix by hand |
+| C008 | warning | parent index entry has content the converter would overwrite: move title and description by hand |
 
 ## Licence
 

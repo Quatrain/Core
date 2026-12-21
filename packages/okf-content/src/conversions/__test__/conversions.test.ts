@@ -1,5 +1,6 @@
 import { Okf, OkfUnsupportedVersionError } from '@quatrain/okf'
 import {
+   bundleDirname,
    checkContentHash,
    contentHashKey,
    conversionChain,
@@ -7,7 +8,10 @@ import {
    OKF_CONVERSIONS,
    OkfActionContextInterface,
    OkfContent,
+   okfV0_3,
+   resolveBundleValue,
 } from '../../index'
+import { pathFieldValues } from '../../operations/references'
 
 const CTX: OkfActionContextInterface = {
    by: 'agent/model-2',
@@ -391,9 +395,10 @@ describe('review fixes', () => {
       expect(plan.changes.find((c) => c.path === 'log.md')).toBeUndefined()
       expect(plan.findings.filter((f) => f.code === 'C003' || f.code === 'C005')).toEqual([])
 
+      const rootChange = plan.changes.find((c) => c.path === 'index.md')
+      expect(rootChange?.after).toContain('* [tables](tables/)\n')
       const targetFs = new MemoryBundleFileSystem(files)
-      await OkfContent.applyPlan(targetFs, plan)
-      expect(await targetFs.read('index.md')).toContain('* [tables](tables/)\n')
+      await expect(OkfContent.applyPlan(targetFs, plan)).rejects.toThrow(/tables\/index\.md/)
    })
 
    it('leaves a sub-directory index unchanged when its parent index has malformed frontmatter', async () => {
@@ -670,5 +675,464 @@ describe('review fixes', () => {
 
       const toV0_3Again = await OkfContent.convert(fs, { to: '0.3' }, CTX)
       expect(toV0_3Again).toEqual({ changes: [], findings: [] })
+   })
+
+   it('updates only top-level okf_version in 0.1 -> 0.2 and leaves nested okf_version unchanged', async () => {
+      const files: Record<string, string> = {
+         'index.md': [
+            '---',
+            'x-acme-meta:',
+            '  okf_version: 0.1',
+            'okf_version: "0.1"',
+            'title: Acme',
+            '---',
+            '',
+            '# Contents',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(fs, { to: '0.2' }, CTX)
+
+      const targetFs = new MemoryBundleFileSystem(files)
+      await OkfContent.applyPlan(targetFs, plan)
+
+      const indexAfter = await targetFs.read('index.md')
+      expect(indexAfter).toContain('x-acme-meta:\n  okf_version: 0.1\n')
+      expect(indexAfter).toContain('\nokf_version: "0.2"\n')
+   })
+
+   it('reports C008 and leaves both files unchanged when parent bullet has annotations or a custom label', async () => {
+      const annotatedFiles: Record<string, string> = {
+         'index.md': [
+            '---',
+            'okf_version: "0.2"',
+            'title: Acme',
+            'description: Acme docs.',
+            'license: CC-BY-4.0',
+            '---',
+            '',
+            '# Contents',
+            '',
+            '* [tables](tables/) - Old text, see [guide](guide.md)',
+            '',
+         ].join('\n'),
+         'tables/index.md': [
+            '---',
+            'title: Tables',
+            'description: All tables.',
+            '---',
+            '',
+            '# Tables',
+            '',
+         ].join('\n'),
+         'guide.md': '# Guide\n',
+      }
+      const annotatedFs = new MemoryBundleFileSystem(annotatedFiles)
+      const annotatedPlan = await OkfContent.convert(annotatedFs, { to: '0.3' }, CTX)
+
+      const annotatedC008 = annotatedPlan.findings.filter((f) => f.code === 'C008')
+      expect(annotatedC008.length).toBe(1)
+      expect(annotatedC008[0].level).toBe('warning')
+      expect(annotatedC008[0].file).toBe('tables/index.md')
+      expect(annotatedPlan.findings.filter((f) => f.code === 'C003')).toEqual([])
+      expect(annotatedPlan.changes.find((c) => c.path === 'tables/index.md')).toBeUndefined()
+
+      const annotatedTarget = new MemoryBundleFileSystem(annotatedFiles)
+      await OkfContent.applyPlan(annotatedTarget, annotatedPlan)
+      expect(await annotatedTarget.read('tables/index.md')).toBe(annotatedFiles['tables/index.md'])
+      expect(await annotatedTarget.read('index.md')).toContain(
+         '* [tables](tables/) - Old text, see [guide](guide.md)\n'
+      )
+
+      const customLabelFiles: Record<string, string> = {
+         'index.md': [
+            '---',
+            'okf_version: "0.2"',
+            'title: Acme',
+            'description: Acme docs.',
+            'license: CC-BY-4.0',
+            '---',
+            '',
+            '# Contents',
+            '',
+            '* [All our tables](tables/)',
+            '',
+         ].join('\n'),
+         'tables/index.md': [
+            '---',
+            'title: Tables',
+            'description: All tables.',
+            '---',
+            '',
+            '# Tables',
+            '',
+         ].join('\n'),
+      }
+      const customFs = new MemoryBundleFileSystem(customLabelFiles)
+      const customPlan = await OkfContent.convert(customFs, { to: '0.3' }, CTX)
+
+      const customC008 = customPlan.findings.filter((f) => f.code === 'C008')
+      expect(customC008.length).toBe(1)
+      expect(customC008[0].level).toBe('warning')
+      expect(customC008[0].file).toBe('tables/index.md')
+      expect(customPlan.findings.filter((f) => f.code === 'C003')).toEqual([])
+      expect(customPlan.changes.find((c) => c.path === 'tables/index.md')).toBeUndefined()
+
+      const plainFiles: Record<string, string> = {
+         'index.md': [
+            '---',
+            'okf_version: "0.2"',
+            'title: Acme',
+            'description: Acme docs.',
+            'license: CC-BY-4.0',
+            '---',
+            '',
+            '# Contents',
+            '',
+            '* [tables](tables/)',
+            '',
+         ].join('\n'),
+         'tables/index.md': [
+            '---',
+            'title: Tables',
+            'description: All tables.',
+            '---',
+            '',
+            '# Tables',
+            '',
+         ].join('\n'),
+      }
+      const plainFs = new MemoryBundleFileSystem(plainFiles)
+      const plainPlan = await OkfContent.convert(plainFs, { to: '0.3' }, CTX)
+
+      expect(plainPlan.findings.filter((f) => f.code === 'C008')).toEqual([])
+      expect(plainPlan.findings.filter((f) => f.code === 'C003').length).toBe(1)
+      const plainTarget = new MemoryBundleFileSystem(plainFiles)
+      await OkfContent.applyPlan(plainTarget, plainPlan)
+      expect(await plainTarget.read('index.md')).toContain('* [Tables](tables/) - All tables.\n')
+      expect(await plainTarget.read('tables/index.md')).toBe('# Tables\n')
+   })
+
+   it('preserves every frontmatter line and horizontal rule when fences have trailing spaces', async () => {
+      const originalConcept = [
+         '--- ',
+         'type: Guide',
+         'title: Spaced Fence',
+         'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         '--- ',
+         '',
+         'Intro.',
+         '',
+         '---',
+         '',
+         'See [doc](tables/doc.md).',
+         '',
+      ].join('\n')
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'tables/doc.md': [
+            '---',
+            'type: Doc',
+            'title: Doc',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Doc.',
+            '',
+         ].join('\n'),
+         'guides/spaced.md': originalConcept,
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Acme docs.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      const change = plan.changes.find((c) => c.path === 'guides/spaced.md')
+      const c006 = plan.findings.filter((f) => f.code === 'C006' && f.file === 'guides/spaced.md')
+      const resultText = change?.after ?? originalConcept
+
+      if (c006.length > 0) {
+         expect(change).toBeUndefined()
+      } else {
+         expect(resultText).toContain('[doc](/tables/doc.md)')
+      }
+
+      for (const fmLine of [
+         'type: Guide',
+         'title: Spaced Fence',
+         'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+      ]) {
+         expect(resultText).toContain(fmLine)
+      }
+      expect(resultText).toContain('\n---\n')
+   })
+
+   it('reports C007 and leaves absolute paths escaping the bundle unchanged in body links and path fields', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'guides/a.md': [
+            '---',
+            'type: Guide',
+            'title: Guide A',
+            'resource: /../outside.sql',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Escape: [outside](/../outside.md).',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Acme docs.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      expect(plan.changes.find((c) => c.path === 'guides/a.md')).toBeUndefined()
+      expect(plan.findings.filter((f) => f.code === 'C001')).toEqual([])
+      const c007 = plan.findings.filter((f) => f.code === 'C007')
+      expect(c007.length).toBe(2)
+      expect(c007.every((f) => f.level === 'warning' && f.file === 'guides/a.md')).toBe(true)
+      expect(c007.some((f) => f.key === 'resource')).toBe(true)
+      expect(c007.some((f) => f.line !== undefined)).toBe(true)
+   })
+})
+
+describe('preservation', () => {
+   const INLINE_CODE_RE = /`[^`]*`/g
+   const LINK_TARGET_RE = /(!?\[[^\]]*\]\(\s*<?)([^)\s>]+)(>?(?:\s+"[^"]*")?\s*\))/g
+   const REF_DEF_TARGET_RE =
+      /^( {0,3}\[(?!\^)[^\]]+\]:\s*<?)([^>\s]+)(>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\r?)$/
+
+   function maskTargets(text: string): string {
+      const lines = text.split('\n')
+      let fence: string | undefined
+      for (let i = 0; i < lines.length; i += 1) {
+         const stripped = lines[i].trimStart()
+         if (fence === undefined && (stripped.startsWith('```') || stripped.startsWith('~~~'))) {
+            fence = stripped.slice(0, 3)
+            continue
+         }
+         if (fence !== undefined) {
+            if (stripped.startsWith(fence)) {
+               fence = undefined
+            }
+            continue
+         }
+         if (lines[i].startsWith('    ') || lines[i].startsWith('\t')) {
+            continue
+         }
+         const refMatch = REF_DEF_TARGET_RE.exec(lines[i])
+         if (refMatch) {
+            lines[i] = `${refMatch[1]}<T>${refMatch[3]}`
+            continue
+         }
+         let out = ''
+         let last = 0
+         for (const match of lines[i].matchAll(INLINE_CODE_RE)) {
+            const start = match.index!
+            out += lines[i].slice(last, start).replace(LINK_TARGET_RE, '$1<T>$3')
+            out += match[0]
+            last = start + match[0].length
+         }
+         out += lines[i].slice(last).replace(LINK_TARGET_RE, '$1<T>$3')
+         lines[i] = out
+      }
+      return lines.join('\n')
+   }
+
+   function stripContentHashLine(text: string): string {
+      const hashKey = contentHashKey()
+      return text
+         .split('\n')
+         .filter((line) => !line.startsWith(`${hashKey}:`))
+         .join('\n')
+   }
+
+   it('preserves body prose, formatting, and frontmatter keys across unusual valid content', async () => {
+      const files: Record<string, string> = {
+         'index.md': [
+            '# Contents',
+            '',
+            '* [tables](tables/) - Core tables, see [notes](notes.md)',
+            '* [guides](guides/)',
+            '',
+         ].join('\n'),
+         'tables/index.md': [
+            '---',
+            'title: Tables',
+            'description: All tables.',
+            '---',
+            '',
+            '# Tables',
+            '',
+            '* [Doc](doc.md)',
+            '',
+         ].join('\n'),
+         'guides/index.md': [
+            '---',
+            'title: Guides',
+            'description: All guides.',
+            '---',
+            '',
+            '# Guides',
+            '',
+            '* [Rich](rich.md)',
+            '',
+         ].join('\n'),
+         'tables/doc.md': [
+            '---',
+            'type: Doc',
+            'title: Doc',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Plain untouched concept.',
+            '',
+         ].join('\n'),
+         'guides/rich.md':
+            '\ufeff' +
+            [
+               '---',
+               'type: Guide',
+               'title: Rich Guide',
+               'resource: references/schema.sql',
+               'sources:',
+               '  - title: Doc',
+               '    resource: tables/doc.md',
+               'x-acme-meta:',
+               '  nested:',
+               '    level: 2',
+               '    flags:',
+               '      - alpha',
+               '      - beta',
+               'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+               '---',
+               '',
+               '<!-- HTML comment before content -->',
+               '',
+               'See [a](tables/doc.md "Title") and trailing text after link[^1].',
+               '',
+               'Inline code `[keep](tables/doc.md)` stays literal.',
+               '',
+               '| Column | Link |',
+               '| --- | --- |',
+               '| Doc | [doc](tables/doc.md) |',
+               '',
+               '```markdown',
+               '---',
+               '[fenced](tables/doc.md)',
+               '```',
+               '',
+               '---',
+               '',
+               '[^1]: Footnote referencing [doc](tables/doc.md) with extra text.',
+               '',
+               '[ref]: tables/doc.md "Ref Title"',
+               '',
+            ].join('\r\n'),
+         'notes.md': [
+            '<!-- plain markdown file -->',
+            '',
+            '# Notes',
+            '',
+            'See [doc](tables/doc.md "Doc") and keep text.',
+            '',
+         ].join('\n'),
+         'references/schema.sql': 'CREATE TABLE docs (id INT);\n',
+         'log.md': [
+            '---',
+            'title: Log',
+            '---',
+            '',
+            '# Log',
+            '',
+         ].join('\n'),
+      }
+
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Acme docs.', license: 'CC-BY-4.0' } },
+         CTX_WITH_HASH
+      )
+
+      expect(plan.findings.filter((f) => f.code === 'C006')).toEqual([])
+      expect(plan.findings.some((f) => f.code === 'C008' && f.file === 'tables/index.md')).toBe(true)
+
+      const targetFs = new MemoryBundleFileSystem(files)
+      await OkfContent.applyPlan(targetFs, plan)
+
+      const changedPaths = new Set(plan.changes.map((c) => c.path))
+      const strippedFiles = new Set(['guides/index.md', 'log.md'])
+      const pathKeys = new Set([
+         'resource',
+         'superseded_by',
+         'computation',
+         'executor',
+         'attester',
+         'sources',
+      ])
+
+      for (const [path, original] of Object.entries(files)) {
+         const converted = await targetFs.read(path)
+         if (converted === original) {
+            expect(changedPaths.has(path)).toBe(false)
+         }
+
+         if (!path.endsWith('.md') || path === 'index.md' || strippedFiles.has(path)) {
+            continue
+         }
+         if (path.endsWith('/index.md')) {
+            // tables/index.md was not stripped because of C008
+            expect(converted).toBe(original)
+            continue
+         }
+
+         const isConcept = okfV0_3.isConceptFile(path.split('/').pop()!)
+         let origDoc
+         try {
+            origDoc = isConcept ? okfV0_3.parse(original) : undefined
+         } catch {
+            origDoc = undefined
+         }
+
+         if (origDoc) {
+            const convDoc = okfV0_3.parse(converted)
+            expect(maskTargets(stripContentHashLine(convDoc.body))).toBe(
+               maskTargets(stripContentHashLine(origDoc.body))
+            )
+
+            const origMeta = origDoc.frontmatter as Record<string, unknown>
+            const convMeta = convDoc.frontmatter as Record<string, unknown>
+            for (const [key, origValue] of Object.entries(origMeta)) {
+               expect(key in convMeta).toBe(true)
+               if (!pathKeys.has(key)) {
+                  expect(convMeta[key]).toEqual(origValue)
+               }
+            }
+
+            const dir = bundleDirname(path)
+            const convPaths = new Map(pathFieldValues(convDoc))
+            for (const [field, oldVal] of pathFieldValues(origDoc)) {
+               const newVal = convPaths.get(field)
+               expect(newVal).toBeDefined()
+               expect(resolveBundleValue(dir, newVal!)).toEqual(resolveBundleValue('', oldVal))
+            }
+         } else {
+            expect(maskTargets(stripContentHashLine(converted))).toBe(
+               maskTargets(stripContentHashLine(original))
+            )
+         }
+      }
+
+      // Unchanged files must be absent from plan.changes
+      expect(changedPaths.has('tables/doc.md')).toBe(false)
+      expect(changedPaths.has('tables/index.md')).toBe(false)
+      expect(changedPaths.has('references/schema.sql')).toBe(false)
    })
 })

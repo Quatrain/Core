@@ -21,14 +21,18 @@ import { bodyLineOf } from '../versions/v0_3/document'
 import { trustTierV0_3, verificationEvents } from '../versions/v0_3/rules'
 import { proseLines } from '../versions/v0_3/validate'
 
-const FRONTMATTER_START_RE = /^\ufeff?---\r?\n/
+const FRONTMATTER_START_RE = /^\ufeff?---[ \t]*\r?\n/
+const FRONTMATTER_END_RE = /^---[ \t]*\r?$/
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
 const INLINE_CODE_RE = /`[^`]*`/g
 const LINK_PARTS_RE = /(!?\[[^\]]*\]\(\s*<?)([^)\s>]+)(>?(?:\s+"[^"]*")?\s*\))/g
 const REF_DEF_RE = /^( {0,3}\[(?!\^)[^\]]+\]:\s*<?)([^>\s]+)(>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\r?)$/
 const BULLET_RE = /^(\s*[*-]\s+)\[((?:\\.|[^\]\\])*)\]\(([^)\s]+)\)(.*)$/
+const UNSAFE_TRAILING_RE = /[[\]()`]/
 const MALFORMED_FRONTMATTER_MESSAGE =
    'frontmatter cannot be parsed: file left unchanged, fix it and convert again'
+const UNSAFE_PARENT_ENTRY_MESSAGE =
+   'the parent index entry has content the converter would overwrite; move the title and description by hand'
 
 type PathRewriteResultType =
    | { status: 'ok'; value: string; changed: boolean }
@@ -97,8 +101,9 @@ function splitFrontmatter(text: string): [string, string] {
    }
    const lines = text.split('\n')
    for (let index = 1; index < lines.length; index += 1) {
-      if (lines[index].replace(/\r$/, '') === '---') {
-         const head = lines.slice(0, index + 1).join('\n') + '\n'
+      if (FRONTMATTER_END_RE.test(lines[index])) {
+         const head =
+            index + 1 < lines.length ? lines.slice(0, index + 1).join('\n') + '\n' : text
          return [head, text.slice(head.length)]
       }
    }
@@ -125,7 +130,13 @@ function rewritePathValue(
    dir: string,
    value: string
 ): PathRewriteResultType {
-   if (value.startsWith('/') || value.startsWith('#') || SCHEME_RE.test(value)) {
+   if (value.startsWith('#') || SCHEME_RE.test(value)) {
+      return { status: 'ok', value, changed: false }
+   }
+   if (value.startsWith('/')) {
+      if (resolveBundleValue(dir, value).kind === 'external') {
+         return { status: 'escapes', value }
+      }
       return { status: 'ok', value, changed: false }
    }
    const fromDir = resolveBundleValue(dir, value)
@@ -348,6 +359,39 @@ function checkVerifications(
    }
 }
 
+function normalizeInlineText(text: string): string {
+   return text.replace(/\s+/g, ' ').trim()
+}
+
+function isSafeParentBullet(
+   existingLabel: string,
+   trailing: string,
+   dirName: string,
+   title: string | undefined,
+   description: string | undefined
+): boolean {
+   const label = normalizeInlineText(existingLabel.replace(/\\([\\[\]])/g, '$1'))
+   const normalizedTitle = title !== undefined ? normalizeInlineText(title) : undefined
+   const labelOk =
+      label === dirName ||
+      label === `${dirName}/` ||
+      (normalizedTitle !== undefined && label === normalizedTitle)
+   if (!labelOk) {
+      return false
+   }
+   if (trailing.trim() === '') {
+      return true
+   }
+   if (description === undefined || !trailing.startsWith(' - ')) {
+      return false
+   }
+   const text = trailing.slice(3)
+   if (UNSAFE_TRAILING_RE.test(text)) {
+      return false
+   }
+   return normalizeInlineText(text) === normalizeInlineText(description)
+}
+
 function updateParentIndexEntry(
    files: Map<string, string>,
    dirs: Set<string>,
@@ -355,21 +399,21 @@ function updateParentIndexEntry(
    subIndexFile: string,
    title: string | undefined,
    description: string | undefined
-): void {
+): boolean {
    const dir = bundleDirname(subIndexFile)
    const parentDir = bundleDirname(dir)
    const dirName = baseName(dir)
    const parentIndex = parentDir === '' ? 'index.md' : `${parentDir}/index.md`
    if (malformed.has(parentIndex)) {
-      return
+      return false
    }
-   const descSuffix = description ? ` - ${description.replace(/\s+/g, ' ').trim()}` : ''
+   const descSuffix = description ? ` - ${normalizeInlineText(description)}` : ''
    const newBullet = `* [${escapeLabel(title ?? dirName)}](${encodePath(dirName)}/)${descSuffix}`
 
    if (!files.has(parentIndex)) {
       files.set(parentIndex, `# Contents\n\n${newBullet}\n`)
       addDirectoryPrefixes(dirs, parentIndex)
-      return
+      return true
    }
 
    const parentText = files.get(parentIndex)!
@@ -388,6 +432,9 @@ function updateParentIndexEntry(
       const [, prefix, existingLabel, href, trailing] = match
       const resolved = resolveBundleValue(parentDir, href)
       if (resolved.kind === 'bundle' && (resolved.path === dir || resolved.path === subIndexFile)) {
+         if (!isSafeParentBullet(existingLabel, trailing, dirName, title, description)) {
+            return false
+         }
          const label = title ? escapeLabel(title) : existingLabel
          const afterLink = description ? descSuffix : trailing
          lines[index] = `${prefix}[${label}](${href})${afterLink}${cr}`
@@ -401,6 +448,7 @@ function updateParentIndexEntry(
       nextBody = nextBody === '' ? `${newBullet}\n` : `${nextBody.replace(/\n*$/, '\n')}${newBullet}\n`
    }
    files.set(parentIndex, parentHead + nextBody)
+   return true
 }
 
 function cleanSubdirectoryIndexes(
@@ -439,12 +487,18 @@ function cleanSubdirectoryIndexes(
          if (malformed.has(parentIndex)) {
             continue
          }
+         if (!updateParentIndexEntry(files, dirs, malformed, file, title, description)) {
+            findings.push({
+               code: 'C008',
+               level: 'warning',
+               file,
+               message: UNSAFE_PARENT_ENTRY_MESSAGE,
+            })
+            continue
+         }
       }
 
       files.set(file, rest.replace(/^(?:[ \t]*\r?\n)+/, ''))
-      if (title !== undefined || description !== undefined) {
-         updateParentIndexEntry(files, dirs, malformed, file, title, description)
-      }
       findings.push({
          code: 'C003',
          level: 'info',

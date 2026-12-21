@@ -14,8 +14,9 @@ import {
 } from '../types'
 import { okfV0_2 } from '../versions/v0_2'
 
-const FRONTMATTER_START_RE = /^\ufeff?---\r?\n/
-const VERSION_LINE_RE = /^(\s*okf_version\s*:\s*)(?:["']0\.1["']|0\.1)(\s*(?:#.*)?\r?)$/
+const FRONTMATTER_START_RE = /^\ufeff?---[ \t]*\r?\n/
+const FRONTMATTER_END_RE = /^---[ \t]*\r?$/
+const VERSION_LINE_RE = /^(okf_version\s*:\s*)(?:["']0\.1["']|0\.1)(\s*(?:#.*)?\r?)$/
 const MALFORMED_FRONTMATTER_MESSAGE =
    'frontmatter cannot be parsed: file left unchanged, fix it and convert again'
 
@@ -25,7 +26,7 @@ function replaceRootVersionToV0_2(text: string): string {
    }
    const lines = text.split('\n')
    for (let index = 1; index < lines.length; index += 1) {
-      if (lines[index].replace(/\r$/, '') === '---') {
+      if (FRONTMATTER_END_RE.test(lines[index])) {
          break
       }
       if (VERSION_LINE_RE.test(lines[index])) {

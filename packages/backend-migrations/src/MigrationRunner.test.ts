@@ -459,7 +459,8 @@ describe('MigrationRunner', () => {
       expect(report.findings[0].code).toBe('M012')
       expect(report.findings[0].level).toBe('error')
       expect(report.findings[0].file).toBe('20261216000000_x.test')
-      expect(report.findings[0].message).toContain('bad content')
+      expect(report.findings[0].message).toContain('Error')
+      expect(report.findings[0].message).not.toContain('bad content')
       expect(report.planned).toEqual([])
       expect(report.applied).toEqual([])
       expect(primary.records).toEqual([])
@@ -852,5 +853,264 @@ describe('MigrationRunner', () => {
          first.findings.some((f) => f.code === 'M008') ||
          second.findings.some((f) => f.code === 'M008')
       expect(bothSucceeded || oneTimedOut).toBe(true)
+   })
+
+   it('never leaks raw external error messages across apply, withSession, lock, and loader failures', async () => {
+      const secrets = ['abc', 'def', 'tok123', 's3cret']
+      const sensitiveMessages = [
+         'password=abc,def',
+         'Authorization: Bearer tok123',
+         'postgres://app:s3cret@db.example.org/acme',
+         'line one password=abc,def\nline two Authorization: Bearer tok123\npostgres://app:s3cret@db.example.org/acme',
+      ]
+
+      const makeCodedError = (message: string): Error =>
+         Object.assign(new RangeError(message), { code: '28P01' })
+
+      const assertNoSecrets = (
+         findings: Array<{ message: string }>,
+         errorCalls: unknown[][],
+         warnCalls: unknown[][],
+         infoCalls: unknown[][]
+      ): void => {
+         for (const finding of findings) {
+            for (const secret of secrets) {
+               expect(finding.message).not.toContain(secret)
+            }
+         }
+         for (const calls of [errorCalls, warnCalls, infoCalls]) {
+            for (const call of calls) {
+               for (const arg of call) {
+                  const text = String(arg)
+                  for (const secret of secrets) {
+                     expect(text).not.toContain(secret)
+                  }
+               }
+            }
+         }
+      }
+
+      const runner = new MigrationRunner()
+
+      for (const rawMsg of sensitiveMessages) {
+         const errorSpy = jest.spyOn(Migration, 'error')
+         const warnSpy = jest.spyOn(Migration, 'warn')
+         const infoSpy = jest.spyOn(Migration, 'info')
+
+         try {
+            // 1. Apply failure
+            Migration.clearLoaders()
+            Migration.clearTargets()
+            const applyTarget = new MemoryMigrationTarget()
+            Migration.addTarget(applyTarget, 'primary')
+            Migration.addLoader({
+               accepts(filePath: string): boolean {
+                  return filePath.endsWith('.test')
+               },
+               async load(
+                  _filePath: string,
+                  content: Uint8Array
+               ): Promise<MigrationInterface> {
+                  return {
+                     version: '20261216000001',
+                     name: 'apply_fail',
+                     kind: 'test',
+                     checksum: migrationChecksum(content),
+                     transactional: true,
+                     async up(): Promise<void> {
+                        throw makeCodedError(rawMsg)
+                     },
+                  }
+               },
+            })
+            await fs.writeFile(
+               path.join(tempDir, '20261216000001_apply_fail.test'),
+               '{}'
+            )
+
+            const applyReport = await runner.run({ directory: tempDir })
+            expect(applyReport.exitCode).toBe(1)
+            const applyFinding = applyReport.findings.find(
+               (f) => f.code === 'M001'
+            )
+            expect(applyFinding?.message).toContain('RangeError (28P01)')
+            assertNoSecrets(
+               applyReport.findings,
+               errorSpy.mock.calls,
+               warnSpy.mock.calls,
+               infoSpy.mock.calls
+            )
+
+            // 2. withSession failure
+            errorSpy.mockClear()
+            warnSpy.mockClear()
+            infoSpy.mockClear()
+            Migration.clearTargets()
+            Migration.addTarget(
+               {
+                  async withSession<T>(): Promise<T> {
+                     throw makeCodedError(rawMsg)
+                  },
+               },
+               'primary'
+            )
+            const sessionReport = await runner.run({ directory: tempDir })
+            expect(sessionReport.exitCode).toBe(2)
+            const sessionFinding = sessionReport.findings.find(
+               (f) => f.code === 'M014'
+            )
+            expect(sessionFinding?.message).toContain('RangeError (28P01)')
+            assertNoSecrets(
+               sessionReport.findings,
+               errorSpy.mock.calls,
+               warnSpy.mock.calls,
+               infoSpy.mock.calls
+            )
+
+            // 3. Lock failure
+            errorSpy.mockClear()
+            warnSpy.mockClear()
+            infoSpy.mockClear()
+            Migration.clearTargets()
+            const innerTarget = new MemoryMigrationTarget()
+            Migration.addTarget(
+               {
+                  async withSession<T>(
+                     fn: (session: MigrationSessionInterface) => Promise<T>
+                  ): Promise<T> {
+                     return innerTarget.withSession(async (session) =>
+                        fn({
+                           ...session,
+                           async lock(): Promise<void> {
+                              throw makeCodedError(rawMsg)
+                           },
+                        })
+                     )
+                  },
+               },
+               'primary'
+            )
+            const lockReport = await runner.run({ directory: tempDir })
+            expect(lockReport.exitCode).toBe(1)
+            const lockFinding = lockReport.findings.find(
+               (f) => f.code === 'M008'
+            )
+            expect(lockFinding?.message).toContain('RangeError (28P01)')
+            assertNoSecrets(
+               lockReport.findings,
+               errorSpy.mock.calls,
+               warnSpy.mock.calls,
+               infoSpy.mock.calls
+            )
+
+            // 4. Loader failure
+            errorSpy.mockClear()
+            warnSpy.mockClear()
+            infoSpy.mockClear()
+            Migration.clearLoaders()
+            Migration.addLoader({
+               accepts(filePath: string): boolean {
+                  return filePath.endsWith('.test')
+               },
+               async load(): Promise<MigrationInterface> {
+                  throw makeCodedError(rawMsg)
+               },
+            })
+            const loaderReport = await runner.run({ directory: tempDir })
+            expect(loaderReport.exitCode).toBe(2)
+            const loaderFinding = loaderReport.findings.find(
+               (f) => f.code === 'M012'
+            )
+            expect(loaderFinding?.message).toContain('RangeError (28P01)')
+            assertNoSecrets(
+               loaderReport.findings,
+               errorSpy.mock.calls,
+               warnSpy.mock.calls,
+               infoSpy.mock.calls
+            )
+         } finally {
+            errorSpy.mockRestore()
+            warnSpy.mockRestore()
+            infoSpy.mockRestore()
+         }
+      }
+   })
+
+   it('returns exit 2 with M012 when a loader returns an invalid migration object', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(): Promise<MigrationInterface> {
+            return {
+               version: '20261216000001',
+               name: 'bad_checksum',
+               kind: 'test',
+               checksum: 'x',
+               transactional: true,
+               async up(): Promise<void> {
+                  return undefined
+               },
+            }
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_bad_checksum.test'),
+         '{}'
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+
+      expect(report.exitCode).toBe(2)
+      expect(report.applied).toEqual([])
+      expect(report.findings).toHaveLength(1)
+      expect(report.findings[0].code).toBe('M012')
+      expect(report.findings[0].level).toBe('error')
+      expect(report.findings[0].file).toBe('20261216000001_bad_checksum.test')
+      expect(report.findings[0].message).toBe(
+         'loader returned an invalid migration: checksum'
+      )
+      expect(primary.lockCalls).toBe(0)
+   })
+
+   it('preserves applied migrations and returns exit 1 with M014 when session teardown throws after commits', async () => {
+      Migration.clearTargets()
+      const inner = new MemoryMigrationTarget()
+      targets.set('primary', inner)
+      const teardownFailingTarget: MigrationTargetInterface = {
+         backend: inner.backend,
+         async withSession<T>(
+            fn: (session: MigrationSessionInterface) => Promise<T>
+         ): Promise<T> {
+            await inner.withSession(fn)
+            throw Object.assign(
+               new Error('close failed password=abc,def'),
+               { code: '08006' }
+            )
+         },
+      }
+      Migration.addTarget(teardownFailingTarget, 'primary')
+
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         JSON.stringify({ set: { widget: 'committed' }, fail: false })
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+
+      expect(report.exitCode).toBe(1)
+      expect(report.planned).toEqual(['20261216000001'])
+      expect(report.applied).toEqual(['20261216000001'])
+      const finding = report.findings.find((f) => f.code === 'M014')
+      expect(finding).toBeDefined()
+      expect(finding?.level).toBe('error')
+      expect(finding?.message).toContain('Error (08006)')
+      expect(finding?.message).not.toContain('abc')
+      expect(finding?.message).not.toContain('def')
+      expect(inner.records.map((r) => r.version)).toEqual(['20261216000001'])
+      expect(inner.state).toEqual({ widget: 'committed' })
    })
 })

@@ -140,6 +140,8 @@ describe('discoverMigrations', () => {
       expect(result.findings[0].code).toBe('M012')
       expect(result.findings[0].level).toBe('error')
       expect(result.findings[0].file).toBe('20261216000001_create_widgets.test')
+      expect(result.findings[0].message).toContain('Error')
+      expect(result.findings[0].message).not.toContain('accepts boom')
       expect(result.findings[0].message).not.toContain('s3cret')
    })
 
@@ -236,5 +238,131 @@ describe('discoverMigrations', () => {
       expect(result.findings[0].code).toBe('M009')
       expect(result.findings[0].level).toBe('error')
       expect(result.findings[0].file).toBe('20261216000001_create_widgets.test')
+   })
+
+   it('reports M012 and skips the file when loader returns null', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(): Promise<MigrationInterface> {
+            return null as unknown as MigrationInterface
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         '{}'
+      )
+
+      const result = await discoverMigrations(tempDir)
+
+      expect(result.migrations).toEqual([])
+      expect(result.findings).toHaveLength(1)
+      expect(result.findings[0].code).toBe('M012')
+      expect(result.findings[0].level).toBe('error')
+      expect(result.findings[0].file).toBe('20261216000001_create_widgets.test')
+      expect(result.findings[0].message).toContain(
+         'loader returned an invalid migration:'
+      )
+   })
+
+   it('reports M012 and skips the file when loader returns an empty object', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(): Promise<MigrationInterface> {
+            return {} as unknown as MigrationInterface
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         '{}'
+      )
+
+      const result = await discoverMigrations(tempDir)
+
+      expect(result.migrations).toEqual([])
+      expect(result.findings).toHaveLength(1)
+      expect(result.findings[0].code).toBe('M012')
+      expect(result.findings[0].level).toBe('error')
+      expect(result.findings[0].file).toBe('20261216000001_create_widgets.test')
+      expect(result.findings[0].message).toBe(
+         'loader returned an invalid migration: version'
+      )
+   })
+
+   it('reports M012 and skips the file when loader returns a migration without up', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(
+            _filePath: string,
+            content: Uint8Array
+         ): Promise<MigrationInterface> {
+            return {
+               version: '20261216000001',
+               name: 'create_widgets',
+               kind: 'test',
+               checksum: migrationChecksum(content),
+               transactional: true,
+            } as unknown as MigrationInterface
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         '{}'
+      )
+
+      const result = await discoverMigrations(tempDir)
+
+      expect(result.migrations).toEqual([])
+      expect(result.findings).toHaveLength(1)
+      expect(result.findings[0].code).toBe('M012')
+      expect(result.findings[0].level).toBe('error')
+      expect(result.findings[0].file).toBe('20261216000001_create_widgets.test')
+      expect(result.findings[0].message).toBe(
+         'loader returned an invalid migration: up'
+      )
+   })
+
+   it('reports M012 and skips the file when loader returns a migration with invalid checksum', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(): Promise<MigrationInterface> {
+            return {
+               version: '20261216000001',
+               name: 'create_widgets',
+               kind: 'test',
+               checksum: 'x',
+               transactional: true,
+               async up(): Promise<void> {
+                  return undefined
+               },
+            }
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         '{}'
+      )
+
+      const result = await discoverMigrations(tempDir)
+
+      expect(result.migrations).toEqual([])
+      expect(result.findings).toHaveLength(1)
+      expect(result.findings[0].code).toBe('M012')
+      expect(result.findings[0].level).toBe('error')
+      expect(result.findings[0].file).toBe('20261216000001_create_widgets.test')
+      expect(result.findings[0].message).toBe(
+         'loader returned an invalid migration: checksum'
+      )
    })
 })

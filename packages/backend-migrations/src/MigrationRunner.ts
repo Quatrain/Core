@@ -1,7 +1,6 @@
 import { discoverMigrations } from './discover'
 import { Migration } from './Migration'
-import { MigrationError } from './MigrationError'
-import { sanitizeMessage } from './sanitize'
+import { describeError, sanitizeMessage } from './sanitize'
 import type {
    AppliedMigrationInterface,
    MigrationContextInterface,
@@ -32,20 +31,6 @@ class SessionOpenError extends Error {
       this.causeError = causeError
       Object.setPrototypeOf(this, new.target.prototype)
    }
-}
-
-const extractErrorDetails = (
-   err: unknown
-): { code?: string; message: string } => {
-   let code: string | undefined
-   if (typeof err === 'object' && err !== null && 'code' in err) {
-      const candidate = (err as { code?: unknown }).code
-      if (typeof candidate === 'string' && candidate.length > 0) {
-         code = sanitizeMessage(candidate)
-      }
-   }
-   const rawMessage = err instanceof Error ? err.message : String(err)
-   return { code, message: sanitizeMessage(rawMessage) }
 }
 
 const createContextLogger = (): MigrationLoggerInterface => ({
@@ -133,21 +118,11 @@ export class MigrationRunner {
             targetOf.set(migration, target)
             targetByAlias.set(alias, target)
          } catch (err) {
-            if (err instanceof MigrationError && err.code === 'M006') {
-               findings.push({
-                  code: 'M006',
-                  level: 'error',
-                  version: migration.version,
-                  message: sanitizeMessage(err.message),
-               })
-               return { exitCode: 2, findings, planned: [], applied: [] }
-            }
-            const details = extractErrorDetails(err)
             findings.push({
                code: 'M006',
                level: 'error',
                version: migration.version,
-               message: details.message,
+               message: sanitizeMessage(describeError(err)),
             })
             return { exitCode: 2, findings, planned: [], applied: [] }
          }
@@ -157,11 +132,10 @@ export class MigrationRunner {
          try {
             targetByAlias.set(Migration.defaultTarget, Migration.getTarget())
          } catch (err) {
-            const details = extractErrorDetails(err)
             findings.push({
                code: 'M006',
                level: 'error',
-               message: details.message,
+               message: sanitizeMessage(describeError(err)),
             })
             return { exitCode: 2, findings, planned: [], applied: [] }
          }
@@ -184,6 +158,9 @@ export class MigrationRunner {
          }
       }
 
+      let planned: string[] = []
+      const applied: string[] = []
+
       try {
          return await openSessions(orderedTargets, async (sessions) => {
             const lockedSessions: MigrationSessionInterface[] = []
@@ -198,11 +175,10 @@ export class MigrationRunner {
                      await session.lock(lockKey, lockTimeoutMs)
                      lockedSessions.push(session)
                   } catch (err) {
-                     const details = extractErrorDetails(err)
                      findings.push({
                         code: 'M008',
                         level: 'error',
-                        message: details.message,
+                        message: sanitizeMessage(describeError(err)),
                      })
                      return { exitCode: 1, findings, planned: [], applied: [] }
                   }
@@ -223,11 +199,10 @@ export class MigrationRunner {
                      const appliedRows = await session.applied()
                      appliedByTarget.set(target, appliedRows)
                   } catch (err) {
-                     const details = extractErrorDetails(err)
                      findings.push({
                         code: 'M010',
                         level: 'error',
-                        message: details.message,
+                        message: sanitizeMessage(describeError(err)),
                      })
                      return { exitCode: 2, findings, planned: [], applied: [] }
                   }
@@ -319,7 +294,7 @@ export class MigrationRunner {
                      !appliedVersions || !appliedVersions.has(migration.version)
                   )
                })
-               const planned = pending.map((migration) => migration.version)
+               planned = pending.map((migration) => migration.version)
 
                for (const migration of pending) {
                   const target = targetOf.get(migration)
@@ -370,19 +345,18 @@ export class MigrationRunner {
                            context,
                         })
                      } catch (err) {
-                        const details = extractErrorDetails(err)
-                        const message = details.code
-                           ? `${details.code}: ${details.message}`
-                           : details.message
+                        const detail = describeError(err)
+                        const message = sanitizeMessage(detail)
+                        const logMessage = sanitizeMessage(
+                           `Migration ${migration.version} (${migration.name}) dry-run failed: ${detail}`
+                        )
                         findings.push({
                            code: 'M001',
                            level: 'error',
                            version: migration.version,
                            message,
                         })
-                        Migration.error(
-                           `Migration ${migration.version} (${migration.name}) dry-run failed${details.code ? ` (${details.code})` : ''}: ${details.message}`
-                        )
+                        Migration.error(logMessage)
                         return { exitCode: 1, findings, planned, applied: [] }
                      }
                   }
@@ -397,7 +371,6 @@ export class MigrationRunner {
                   }
                }
 
-               const applied: string[] = []
                for (const migration of pending) {
                   const target = targetOf.get(migration)
                   const session = target ? sessions.get(target) : undefined
@@ -417,22 +390,23 @@ export class MigrationRunner {
                      })
                      applied.push(migration.version)
                      Migration.info(
-                        `Migration ${migration.version} (${migration.name}) applied in ${report.durationMs}ms (recovered: ${report.recovered.length})`
+                        sanitizeMessage(
+                           `Migration ${migration.version} (${migration.name}) applied in ${report.durationMs}ms (recovered: ${report.recovered.length})`
+                        )
                      )
                   } catch (err) {
-                     const details = extractErrorDetails(err)
-                     const message = details.code
-                        ? `${details.code}: ${details.message}`
-                        : details.message
+                     const detail = describeError(err)
+                     const message = sanitizeMessage(detail)
+                     const logMessage = sanitizeMessage(
+                        `Migration ${migration.version} (${migration.name}) failed: ${detail}`
+                     )
                      findings.push({
                         code: 'M001',
                         level: 'error',
                         version: migration.version,
                         message,
                      })
-                     Migration.error(
-                        `Migration ${migration.version} (${migration.name}) failed${details.code ? ` (${details.code})` : ''}: ${details.message}`
-                     )
+                     Migration.error(logMessage)
                      return { exitCode: 1, findings, planned, applied }
                   }
                }
@@ -443,8 +417,9 @@ export class MigrationRunner {
                   try {
                      await session.unlock(lockKey)
                   } catch (unlockErr) {
-                     const details = extractErrorDetails(unlockErr)
-                     const message = `Failed to unlock migration lock '${lockKey}': ${details.message}`
+                     const message = sanitizeMessage(
+                        `Failed to unlock migration lock '${lockKey}': ${describeError(unlockErr)}`
+                     )
                      findings.push({
                         code: 'M015',
                         level: 'warning',
@@ -456,26 +431,29 @@ export class MigrationRunner {
             }
          })
       } catch (err) {
+         const exitCode: 1 | 2 = applied.length > 0 ? 1 : 2
          if (err instanceof SessionOpenError) {
-            const details = extractErrorDetails(err.causeError)
-            const message = `target ${err.alias} is unavailable: ${details.message}`
+            const message = sanitizeMessage(
+               `target ${err.alias} is unavailable: ${describeError(err.causeError)}`
+            )
             findings.push({
                code: 'M014',
                level: 'error',
                message,
             })
             Migration.error(message)
-            return { exitCode: 2, findings, planned: [], applied: [] }
+            return { exitCode, findings, planned, applied }
          }
-         const details = extractErrorDetails(err)
-         const message = `target session error: ${details.message}`
+         const message = sanitizeMessage(
+            `target session error: ${describeError(err)}`
+         )
          findings.push({
             code: 'M014',
             level: 'error',
             message,
          })
          Migration.error(message)
-         return { exitCode: 2, findings, planned: [], applied: [] }
+         return { exitCode, findings, planned, applied }
       }
    }
 }

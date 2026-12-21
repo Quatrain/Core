@@ -45,6 +45,8 @@ if (report.exitCode !== 0) {
 Exit codes: `0` on success (including warnings and info findings), `1` on runtime or validation
 error, `2` on discovery, configuration, target availability, or tracking-store error.
 
+Findings and logs never contain raw external error messages, only the error class and driver code.
+
 | Code | Level | Exit code | Meaning |
 |---|---|---|---|
 | M001 | error | 1 | migration failed; later migrations are not applied |

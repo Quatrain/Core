@@ -183,4 +183,56 @@ describe('describeError', () => {
       expect(result).not.toContain('abc')
       expect(result).not.toContain('def')
    })
+
+   it('never throws on hostile errors, proxies, or objects with throwing toString', () => {
+      const throwingGettersError = new Error('sensitive message')
+      Object.defineProperty(throwingGettersError, 'name', {
+         get() {
+            throw new Error('name getter failed')
+         },
+      })
+      Object.defineProperty(throwingGettersError, 'code', {
+         get() {
+            throw new Error('code getter failed')
+         },
+      })
+
+      const throwTrap = (): never => {
+         throw new Error('proxy trap failed')
+      }
+      const throwingProxy = new Proxy(
+         {},
+         {
+            get: throwTrap,
+            set: throwTrap,
+            has: throwTrap,
+            deleteProperty: throwTrap,
+            ownKeys: throwTrap,
+            getOwnPropertyDescriptor: throwTrap,
+            defineProperty: throwTrap,
+            getPrototypeOf: throwTrap,
+            setPrototypeOf: throwTrap,
+            isExtensible: throwTrap,
+            preventExtensions: throwTrap,
+            apply: throwTrap,
+            construct: throwTrap,
+         }
+      )
+
+      const throwingToStringObject = {
+         toString(): string {
+            throw new Error('toString failed')
+         },
+      }
+      const throwingToStringError = Object.assign(new Error('secret'), {
+         toString(): string {
+            throw new Error('toString failed')
+         },
+      })
+
+      expect(describeError(throwingGettersError)).toBe('unprintable error')
+      expect(describeError(throwingProxy)).toBe('unprintable error')
+      expect(describeError(throwingToStringObject)).toBe('non-error value')
+      expect(describeError(throwingToStringError)).toBe('Error')
+   })
 })

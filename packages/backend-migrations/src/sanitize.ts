@@ -36,48 +36,53 @@ export function sanitizeMessage(message: string): string {
 /**
  * Describes an external error without its message: class name and driver code only.
  * Preserves the sanitized message only for engine-created `MigrationError` instances.
+ * Never throws; returns `'unprintable error'` if inspecting the error raises an exception.
  *
  * @param error - Unknown thrown value to describe.
- * @returns Safe error description containing only allow-listed class name and optional code, or `'non-error value'`.
+ * @returns Safe error description containing only allow-listed class name and optional code, `'non-error value'`, or `'unprintable error'`.
  */
 export function describeError(error: unknown): string {
-   if (isEngineError(error)) {
-      return sanitizeMessage(error.message)
-   }
-   if (!(error instanceof Error)) {
-      return 'non-error value'
-   }
-
-   let candidateName: string
-   if (
-      typeof error.name === 'string' &&
-      error.name.length > 0 &&
-      error.name !== 'Error'
-   ) {
-      candidateName = error.name
-   } else if (
-      typeof error.constructor === 'function' &&
-      error.constructor.name.length > 0
-   ) {
-      candidateName = error.constructor.name
-   } else {
-      candidateName = error.name
-   }
-
-   const className =
-      typeof candidateName === 'string' && ERROR_NAME_PATTERN.test(candidateName)
-         ? candidateName
-         : 'Error'
-
-   if ('code' in error) {
-      const candidateCode = (error as { code?: unknown }).code
-      if (
-         typeof candidateCode === 'string' &&
-         ERROR_CODE_PATTERN.test(candidateCode)
-      ) {
-         return `${className} (${candidateCode})`
+   try {
+      if (isEngineError(error)) {
+         return sanitizeMessage(error.message)
       }
-   }
+      if (!(error instanceof Error)) {
+         return 'non-error value'
+      }
 
-   return className
+      let candidateName: string
+      if (
+         typeof error.name === 'string' &&
+         error.name.length > 0 &&
+         error.name !== 'Error'
+      ) {
+         candidateName = error.name
+      } else if (
+         typeof error.constructor === 'function' &&
+         error.constructor.name.length > 0
+      ) {
+         candidateName = error.constructor.name
+      } else {
+         candidateName = error.name
+      }
+
+      const className =
+         typeof candidateName === 'string' && ERROR_NAME_PATTERN.test(candidateName)
+            ? candidateName
+            : 'Error'
+
+      if ('code' in error) {
+         const candidateCode = (error as { code?: unknown }).code
+         if (
+            typeof candidateCode === 'string' &&
+            ERROR_CODE_PATTERN.test(candidateCode)
+         ) {
+            return `${className} (${candidateCode})`
+         }
+      }
+
+      return className
+   } catch {
+      return 'unprintable error'
+   }
 }

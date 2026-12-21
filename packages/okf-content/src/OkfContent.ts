@@ -4,15 +4,30 @@
  * @license AGPL-3.0-only
  */
 
-import { BundleFileSystemInterface, Okf, OkfFormatError, parseOkfDocument } from '@quatrain/okf'
-import { OkfContentVersionModuleInterface, OkfDetectedVersionInterface } from './types'
+import { BundleFileSystemInterface, Okf, OkfFormatError, OkfProfileInterface, parseOkfDocument } from '@quatrain/okf'
+import { baseName, OkfBundle, OkfConceptFilterInterface } from './bundle/OkfBundle'
+import * as operations from './operations/concepts'
+import * as bundleOperations from './operations/bundleOperations'
+import { conversionChain } from './conversions'
+import { checkContentHash, OkfContentProfileInterface } from './hash/contentHash'
+import {
+   OkfActionContextInterface,
+   OkfContentVersionModuleInterface,
+   OkfConvertOptionsInterface,
+   OkfDetectedVersionInterface,
+   OkfFileChangeInterface,
+   OkfFindingInterface,
+   OkfPlanInterface,
+   OkfValidateOptionsInterface,
+} from './types'
 import { okfV0_2 } from './versions/v0_2'
+import { okfV0_3 } from './versions/v0_3'
 
 /** Version assumed when a bundle does not declare one (upstream §12.1 tolerance). */
 export const OKF_DEFAULT_VERSION = '0.2'
 
 /** Version modules shipped with this package, registered on load. */
-export const OKF_BUILT_IN_VERSIONS: readonly OkfContentVersionModuleInterface[] = [okfV0_2]
+export const OKF_BUILT_IN_VERSIONS: readonly OkfContentVersionModuleInterface[] = [okfV0_2, okfV0_3]
 
 /**
  * Versioned OKF content: detects the version of a bundle and gives its module.
@@ -64,6 +79,223 @@ export class OkfContent extends Okf {
       const version = typeof declared === 'number' ? declared.toFixed(1) : String(declared)
       OkfContent.module(version)
       return { version, declared: true }
+   }
+
+   /**
+    * Opens a bundle with the module of its version.
+    *
+    * @throws {OkfUnsupportedVersionError} If the declared version is not registered.
+    */
+   static async openBundle(fs: BundleFileSystemInterface): Promise<OkfBundle> {
+      const { version, declared } = await OkfContent.detectVersion(fs)
+      const module = OkfContent.module(version)
+      const files = (await fs.list()).filter((path) => !path.split('/').some((segment) => segment.startsWith('.')))
+      let meta: Record<string, unknown> = {}
+      if (files.includes('index.md')) {
+         try {
+            meta = OkfBundle.metaOf(module.parse(await fs.read('index.md')))
+         } catch (error) {
+            if (!(error instanceof OkfFormatError)) {
+               throw error
+            }
+         }
+      }
+      return new OkfBundle(fs, files, version, declared, module, meta)
+   }
+
+   /**
+    * Checks a bundle: the bundle-level rules of its version module when it has them,
+    * else each concept, then the content hash of each concept (`X001`-`X003`, RFC-001
+    * §16). Adds `W125` when the bundle does not declare its version.
+    */
+   static async validate(
+      bundle: OkfBundle,
+      options: OkfValidateOptionsInterface & { profile?: OkfContentProfileInterface; strict?: boolean } = {}
+   ): Promise<OkfFindingInterface[]> {
+      const findings = await OkfContent.validateFormat(bundle, options)
+      for await (const concept of bundle.concepts()) {
+         for (const finding of checkContentHash(concept.document, { ...options.profile?.contentHash, strict: options.strict })) {
+            findings.push({ ...finding, file: concept.path })
+         }
+      }
+      return findings
+   }
+
+   /** Format checks only (specification and profile), without the content checks. */
+   protected static async validateFormat(
+      bundle: OkfBundle,
+      options: OkfValidateOptionsInterface & { profile?: OkfProfileInterface } = {}
+   ): Promise<OkfFindingInterface[]> {
+      const findings: OkfFindingInterface[] = []
+      if (!bundle.declared) {
+         const file = bundle.files.includes('index.md') ? 'index.md' : ''
+         findings.push({
+            code: 'W125',
+            level: 'warning',
+            file,
+            message: 'declare the bundle version with okf_version in a bundle-root index.md (section 8.1)',
+         })
+      }
+      if (bundle.module.validateBundle) {
+         return [...findings, ...(await bundle.module.validateBundle(bundle, options.profile, options))]
+      }
+      for (const path of bundle.files) {
+         if (!bundle.isConceptPath(path)) {
+            continue
+         }
+         try {
+            const document = bundle.module.parse(await bundle.fs.read(path))
+            for (const finding of bundle.module.validate(document, options.profile, options)) {
+               findings.push({ ...finding, file: path })
+            }
+         } catch (error) {
+            if (!(error instanceof OkfFormatError)) {
+               throw error
+            }
+            findings.push({ code: 'E900', level: 'error', file: path, message: error.message })
+         }
+      }
+      return findings
+   }
+
+   /** Plans a new concept. See `createConcept`. */
+   static createConcept(bundle: OkfBundle, input: operations.OkfNewConceptInputInterface, ctx: OkfActionContextInterface): Promise<OkfPlanInterface> {
+      return operations.createConcept(bundle, input, ctx)
+   }
+
+   /** Plans a meaningful change record. See `touchConcept`. */
+   static touchConcept(bundle: OkfBundle, id: string, ctx: OkfActionContextInterface): Promise<OkfPlanInterface> {
+      return operations.touchConcept(bundle, id, ctx)
+   }
+
+   /** Plans a verification event. See `verifyConcept`. */
+   static verifyConcept(bundle: OkfBundle, id: string, ctx: OkfActionContextInterface): Promise<OkfPlanInterface> {
+      return operations.verifyConcept(bundle, id, ctx)
+   }
+
+   /** Plans a deprecation. See `deprecateConcept`. */
+   static deprecateConcept(
+      bundle: OkfBundle,
+      id: string,
+      options: { supersededBy?: string },
+      ctx: OkfActionContextInterface
+   ): Promise<OkfPlanInterface> {
+      return operations.deprecateConcept(bundle, id, options, ctx)
+   }
+
+   /** Plans a move with a deprecated stub at the old path. See `moveConcept`. */
+   static moveConcept(bundle: OkfBundle, from: string, to: string, ctx: OkfActionContextInterface): Promise<OkfPlanInterface> {
+      return bundleOperations.moveConcept(bundle, from, to, ctx)
+   }
+
+   /** Plans the regeneration of the index files. See `regenerateIndexes`. */
+   static regenerateIndexes(bundle: OkfBundle): Promise<OkfPlanInterface> {
+      return bundleOperations.regenerateIndexes(bundle)
+   }
+
+   /** Summarises concepts: trust, freshness, lifecycle. See `scan`. */
+   static scan(bundle: OkfBundle, filter?: OkfConceptFilterInterface): Promise<bundleOperations.OkfScanRowInterface[]> {
+      return bundleOperations.scan(bundle, filter)
+   }
+
+   /** Plans a sub-bundle from seed concepts. See `compose`. */
+   static compose(bundle: OkfBundle, manifest: bundleOperations.OkfComposeManifestInterface): Promise<OkfPlanInterface> {
+      return bundleOperations.compose(bundle, manifest)
+   }
+
+   /**
+    * Plans the conversion of a bundle to a newer OKF version (RFC-001 §5.3).
+    *
+    * Never writes to the source: returns a plan with the changed files and findings.
+    */
+   static async convert(
+      source: OkfBundle | BundleFileSystemInterface,
+      options: OkfConvertOptionsInterface = {},
+      ctx: OkfActionContextInterface
+   ): Promise<OkfPlanInterface> {
+      operations.assertContext(ctx)
+      const fs = source instanceof OkfBundle ? source.fs : source
+      let from: string
+      if (options.from !== undefined) {
+         from = options.from
+      } else if (source instanceof OkfBundle) {
+         from = source.version
+      } else {
+         let detected: string | undefined
+         if (await fs.exists('index.md')) {
+            try {
+               const declared = parseOkfDocument(await fs.read('index.md')).frontmatter.okf_version
+               if (declared === '0.1' || declared === 0.1) {
+                  detected = '0.1'
+               }
+            } catch (error) {
+               if (!(error instanceof OkfFormatError)) {
+                  throw error
+               }
+            }
+         }
+         from = detected ?? (await OkfContent.detectVersion(fs)).version
+      }
+
+      const target = options.to ?? Okf.latestVersion
+      const targetModule = OkfContent.module(target)
+      const chain = conversionChain(from, target)
+      if (chain.length === 0) {
+         return { changes: [], findings: [] }
+      }
+
+      const paths =
+         source instanceof OkfBundle
+            ? source.files
+            : (await fs.list()).filter((path) => !path.split('/').some((segment) => segment.startsWith('.')))
+      const originals = new Map<string, string>()
+      const files = new Map<string, string>()
+      for (const path of paths) {
+         const text = await fs.read(path)
+         originals.set(path, text)
+         files.set(path, text)
+      }
+
+      const findings: OkfFindingInterface[] = []
+      for (const step of chain) {
+         findings.push(...step.convert(files, options, ctx))
+      }
+
+      if (ctx.contentHash !== false) {
+         for (const [path, text] of files.entries()) {
+            if (text === originals.get(path) || !targetModule.isConceptFile(baseName(path))) {
+               continue
+            }
+            try {
+               const document = targetModule.parse(text)
+               if (typeof document.frontmatter.type !== 'string' || document.frontmatter.type.trim() === '') {
+                  continue
+               }
+               operations.applyContentHash(document, ctx)
+               files.set(path, targetModule.serialize(document))
+            } catch (error) {
+               if (!(error instanceof OkfFormatError)) {
+                  throw error
+               }
+            }
+         }
+      }
+
+      const allPaths = [...new Set([...originals.keys(), ...files.keys()])].sort()
+      const changes: OkfFileChangeInterface[] = []
+      for (const path of allPaths) {
+         const before = originals.has(path) ? originals.get(path)! : null
+         const after = files.has(path) ? files.get(path)! : null
+         if (before !== after) {
+            changes.push({ path, before, after })
+         }
+      }
+      return { changes, findings }
+   }
+
+   /** Writes a plan, refusing files changed since it was made. */
+   static applyPlan(fs: BundleFileSystemInterface, plan: OkfPlanInterface): Promise<void> {
+      return operations.applyPlan(fs, plan)
    }
 }
 

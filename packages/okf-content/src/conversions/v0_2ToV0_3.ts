@@ -21,26 +21,78 @@ import { bodyLineOf } from '../versions/v0_3/document'
 import { trustTierV0_3, verificationEvents } from '../versions/v0_3/rules'
 import { proseLines } from '../versions/v0_3/validate'
 
+const FRONTMATTER_START_RE = /^\ufeff?---\r?\n/
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
 const INLINE_CODE_RE = /`[^`]*`/g
-const LINK_PARTS_RE = /(?<!!)(\[[^\]]*\]\(\s*<?)([^)\s>]+)(>?(?:\s+"[^"]*")?\s*\))/g
+const LINK_PARTS_RE = /(!?\[[^\]]*\]\(\s*<?)([^)\s>]+)(>?(?:\s+"[^"]*")?\s*\))/g
+const REF_DEF_RE = /^( {0,3}\[(?!\^)[^\]]+\]:\s*<?)([^>\s]+)(>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\r?)$/
 const BULLET_RE = /^(\s*[*-]\s+)\[((?:\\.|[^\]\\])*)\]\(([^)\s]+)\)(.*)$/
+const MALFORMED_FRONTMATTER_MESSAGE =
+   'frontmatter cannot be parsed: file left unchanged, fix it and convert again'
 
-function existsInBundle(files: Map<string, string>, path: string): boolean {
-   if (path === '' || files.has(path)) {
-      return true
+type PathRewriteResultType =
+   | { status: 'ok'; value: string; changed: boolean }
+   | { status: 'unresolved'; value: string }
+   | { status: 'escapes'; value: string }
+
+function addDirectoryPrefixes(dirs: Set<string>, filePath: string): void {
+   let slash = filePath.lastIndexOf('/')
+   while (slash > 0) {
+      const dir = filePath.slice(0, slash)
+      if (dirs.has(dir)) {
+         break
+      }
+      dirs.add(dir)
+      slash = dir.lastIndexOf('/')
    }
-   const prefix = `${path}/`
+}
+
+function buildDirectorySet(files: Map<string, string>): Set<string> {
+   const dirs = new Set<string>()
    for (const file of files.keys()) {
-      if (file.startsWith(prefix)) {
-         return true
+      addDirectoryPrefixes(dirs, file)
+   }
+   return dirs
+}
+
+function existsInBundle(files: Map<string, string>, dirs: Set<string>, path: string): boolean {
+   return path === '' || files.has(path) || dirs.has(path)
+}
+
+function collectMalformedFrontmatter(
+   files: Map<string, string>,
+   findings: OkfFindingInterface[]
+): Set<string> {
+   const malformed = new Set<string>()
+   for (const file of [...files.keys()].sort()) {
+      if (!file.endsWith('.md')) {
+         continue
+      }
+      const text = files.get(file)!
+      if (!FRONTMATTER_START_RE.test(text)) {
+         continue
+      }
+      try {
+         okfV0_3.parse(text)
+      } catch (error) {
+         if (error instanceof OkfFormatError) {
+            malformed.add(file)
+            findings.push({
+               code: 'C006',
+               level: 'error',
+               file,
+               message: MALFORMED_FRONTMATTER_MESSAGE,
+            })
+            continue
+         }
+         throw error
       }
    }
-   return false
+   return malformed
 }
 
 function splitFrontmatter(text: string): [string, string] {
-   if (!/^\ufeff?---\r?\n/.test(text)) {
+   if (!FRONTMATTER_START_RE.test(text)) {
       return ['', text]
    }
    const lines = text.split('\n')
@@ -58,26 +110,41 @@ function escapeLabel(text: string): string {
 }
 
 function encodePath(path: string): string {
-   return path.replace(/ /g, '%20').replace(/\(/g, '%28').replace(/\)/g, '%29')
+   return path
+      .replace(/%/g, '%25')
+      .replace(/ /g, '%20')
+      .replace(/\(/g, '%28')
+      .replace(/\)/g, '%29')
+      .replace(/#/g, '%23')
+      .replace(/\?/g, '%3F')
 }
 
 function rewritePathValue(
    files: Map<string, string>,
+   dirs: Set<string>,
    dir: string,
    value: string
-): { value: string; changed: boolean; broken: boolean } {
+): PathRewriteResultType {
    if (value.startsWith('/') || value.startsWith('#') || SCHEME_RE.test(value)) {
-      return { value, changed: false, broken: false }
+      return { status: 'ok', value, changed: false }
    }
    const fromDir = resolveBundleValue(dir, value)
-   if (fromDir.kind === 'bundle' && existsInBundle(files, fromDir.path)) {
-      return { value, changed: false, broken: false }
+   if (fromDir.kind === 'external') {
+      return { status: 'escapes', value }
+   }
+   if (existsInBundle(files, dirs, fromDir.path)) {
+      return { status: 'ok', value, changed: false }
    }
    const fromRoot = resolveBundleValue('', value)
-   if (fromRoot.kind === 'bundle' && existsInBundle(files, fromRoot.path)) {
-      return { value: `/${value}`, changed: true, broken: false }
+   if (fromRoot.kind === 'bundle' && existsInBundle(files, dirs, fromRoot.path)) {
+      const suffixAt = value.search(/[#?]/)
+      const suffix = suffixAt < 0 ? '' : value.slice(suffixAt)
+      const pathPart = suffixAt < 0 ? value : value.slice(0, suffixAt)
+      const trailing = pathPart.endsWith('/') && fromRoot.path !== '' ? '/' : ''
+      const rewritten = `/${encodePath(fromRoot.path)}${trailing}${suffix}`
+      return { status: 'ok', value: rewritten, changed: rewritten !== value }
    }
-   return { value, changed: false, broken: true }
+   return { status: 'unresolved', value }
 }
 
 function setPathField(meta: Record<string, unknown>, field: string, value: string): void {
@@ -133,26 +200,42 @@ function rewriteBodyLinks(
    file: string,
    dir: string,
    files: Map<string, string>,
+   dirs: Set<string>,
    findings: OkfFindingInterface[]
 ): { body: string; changed: boolean } {
    const lines = body.split('\n')
    let changed = false
+   const applyTarget = (target: string, line: number): string => {
+      const resolution = rewritePathValue(files, dirs, dir, target)
+      if (resolution.status === 'escapes') {
+         findings.push({
+            code: 'C007',
+            level: 'warning',
+            file,
+            line,
+            message: `link target '${target}' escapes the bundle`,
+         })
+         return target
+      }
+      if (resolution.status === 'unresolved') {
+         findings.push({
+            code: 'C001',
+            level: 'warning',
+            file,
+            line,
+            message: `link target '${target}' resolves neither from '${dir || '.'}' nor from the bundle root`,
+         })
+         return target
+      }
+      return resolution.value
+   }
    for (const [offset] of proseLines(body)) {
       const original = lines[offset]
-      const updated = rewriteLineLinks(original, (target) => {
-         const resolution = rewritePathValue(files, dir, target)
-         if (resolution.broken) {
-            findings.push({
-               code: 'C001',
-               level: 'warning',
-               file,
-               line: bodyLine + offset,
-               message: `link target '${target}' resolves neither from '${dir || '.'}' nor from the bundle root`,
-            })
-            return target
-         }
-         return resolution.value
-      })
+      const line = bodyLine + offset
+      const refMatch = REF_DEF_RE.exec(original)
+      const updated = refMatch
+         ? `${refMatch[1]}${applyTarget(refMatch[2], line)}${refMatch[3]}`
+         : rewriteLineLinks(original, (target) => applyTarget(target, line))
       if (updated !== original) {
          lines[offset] = updated
          changed = true
@@ -161,9 +244,14 @@ function rewriteBodyLinks(
    return { body: changed ? lines.join('\n') : body, changed }
 }
 
-function rewritePaths(files: Map<string, string>, findings: OkfFindingInterface[]): void {
+function rewritePaths(
+   files: Map<string, string>,
+   dirs: Set<string>,
+   malformed: Set<string>,
+   findings: OkfFindingInterface[]
+): void {
    for (const file of [...files.keys()].sort()) {
-      if (!file.endsWith('.md')) {
+      if (!file.endsWith('.md') || malformed.has(file)) {
          continue
       }
       const text = files.get(file)!
@@ -182,8 +270,16 @@ function rewritePaths(files: Map<string, string>, findings: OkfFindingInterface[
             const meta = document.frontmatter as Record<string, unknown>
             let frontmatterChanged = false
             for (const [field, value] of pathFieldValues(document)) {
-               const resolution = rewritePathValue(files, dir, value)
-               if (resolution.broken) {
+               const resolution = rewritePathValue(files, dirs, dir, value)
+               if (resolution.status === 'escapes') {
+                  findings.push({
+                     code: 'C007',
+                     level: 'warning',
+                     file,
+                     key: field,
+                     message: `${field} '${value}' escapes the bundle`,
+                  })
+               } else if (resolution.status === 'unresolved') {
                   findings.push({
                      code: 'C001',
                      level: 'warning',
@@ -197,7 +293,7 @@ function rewritePaths(files: Map<string, string>, findings: OkfFindingInterface[
                }
             }
             const bodyLine = bodyLineOf(document) ?? 1
-            const bodyResult = rewriteBodyLinks(document.body, bodyLine, file, dir, files, findings)
+            const bodyResult = rewriteBodyLinks(document.body, bodyLine, file, dir, files, dirs, findings)
             if (frontmatterChanged || bodyResult.changed) {
                document.body = bodyResult.body
                files.set(file, okfV0_3.serialize(document))
@@ -208,16 +304,20 @@ function rewritePaths(files: Map<string, string>, findings: OkfFindingInterface[
 
       const [head, body] = splitFrontmatter(text)
       const headLines = head === '' ? 0 : head.split('\n').length - 1
-      const bodyResult = rewriteBodyLinks(body, headLines + 1, file, dir, files, findings)
+      const bodyResult = rewriteBodyLinks(body, headLines + 1, file, dir, files, dirs, findings)
       if (bodyResult.changed) {
          files.set(file, head + bodyResult.body)
       }
    }
 }
 
-function checkVerifications(files: Map<string, string>, findings: OkfFindingInterface[]): void {
+function checkVerifications(
+   files: Map<string, string>,
+   malformed: Set<string>,
+   findings: OkfFindingInterface[]
+): void {
    for (const file of [...files.keys()].sort()) {
-      if (!okfV0_3.isConceptFile(baseName(file))) {
+      if (!okfV0_3.isConceptFile(baseName(file)) || malformed.has(file)) {
          continue
       }
       let document: OkfDocumentInterface
@@ -250,6 +350,8 @@ function checkVerifications(files: Map<string, string>, findings: OkfFindingInte
 
 function updateParentIndexEntry(
    files: Map<string, string>,
+   dirs: Set<string>,
+   malformed: Set<string>,
    subIndexFile: string,
    title: string | undefined,
    description: string | undefined
@@ -258,11 +360,15 @@ function updateParentIndexEntry(
    const parentDir = bundleDirname(dir)
    const dirName = baseName(dir)
    const parentIndex = parentDir === '' ? 'index.md' : `${parentDir}/index.md`
+   if (malformed.has(parentIndex)) {
+      return
+   }
    const descSuffix = description ? ` - ${description.replace(/\s+/g, ' ').trim()}` : ''
    const newBullet = `* [${escapeLabel(title ?? dirName)}](${encodePath(dirName)}/)${descSuffix}`
 
    if (!files.has(parentIndex)) {
       files.set(parentIndex, `# Contents\n\n${newBullet}\n`)
+      addDirectoryPrefixes(dirs, parentIndex)
       return
    }
 
@@ -271,7 +377,7 @@ function updateParentIndexEntry(
    const lines = parentBody.split('\n')
    let updated = false
 
-   for (let index = 0; index < lines.length; index += 1) {
+   for (const [index] of proseLines(parentBody)) {
       const rawLine = lines[index]
       const cr = rawLine.endsWith('\r') ? '\r' : ''
       const line = cr ? rawLine.slice(0, -1) : rawLine
@@ -297,9 +403,14 @@ function updateParentIndexEntry(
    files.set(parentIndex, parentHead + nextBody)
 }
 
-function cleanSubdirectoryIndexes(files: Map<string, string>, findings: OkfFindingInterface[]): void {
+function cleanSubdirectoryIndexes(
+   files: Map<string, string>,
+   dirs: Set<string>,
+   malformed: Set<string>,
+   findings: OkfFindingInterface[]
+): void {
    for (const file of [...files.keys()].sort()) {
-      if (file === 'index.md' || baseName(file) !== 'index.md') {
+      if (file === 'index.md' || baseName(file) !== 'index.md' || malformed.has(file)) {
          continue
       }
       const text = files.get(file)!
@@ -322,9 +433,17 @@ function cleanSubdirectoryIndexes(files: Map<string, string>, findings: OkfFindi
             ? meta.description.trim()
             : undefined
 
+      if (title !== undefined || description !== undefined) {
+         const parentDir = bundleDirname(bundleDirname(file))
+         const parentIndex = parentDir === '' ? 'index.md' : `${parentDir}/index.md`
+         if (malformed.has(parentIndex)) {
+            continue
+         }
+      }
+
       files.set(file, rest.replace(/^(?:[ \t]*\r?\n)+/, ''))
       if (title !== undefined || description !== undefined) {
-         updateParentIndexEntry(files, file, title, description)
+         updateParentIndexEntry(files, dirs, malformed, file, title, description)
       }
       findings.push({
          code: 'C003',
@@ -335,9 +454,13 @@ function cleanSubdirectoryIndexes(files: Map<string, string>, findings: OkfFindi
    }
 }
 
-function cleanLogs(files: Map<string, string>, findings: OkfFindingInterface[]): void {
+function cleanLogs(
+   files: Map<string, string>,
+   malformed: Set<string>,
+   findings: OkfFindingInterface[]
+): void {
    for (const file of [...files.keys()].sort()) {
-      if (baseName(file) !== 'log.md') {
+      if (baseName(file) !== 'log.md' || malformed.has(file)) {
          continue
       }
       const text = files.get(file)!
@@ -357,9 +480,14 @@ function cleanLogs(files: Map<string, string>, findings: OkfFindingInterface[]):
 
 function updateRootIndex(
    files: Map<string, string>,
+   dirs: Set<string>,
    options: OkfConvertOptionsInterface,
+   malformed: Set<string>,
    findings: OkfFindingInterface[]
 ): void {
+   if (malformed.has('index.md')) {
+      return
+   }
    const current = files.get('index.md')
    let existing: Record<string, unknown> = {}
    let body: string
@@ -407,6 +535,7 @@ function updateRootIndex(
 
    const extraYaml = Object.keys(restMeta).length > 0 ? stringify(restMeta, { lineWidth: 0 }) : ''
    files.set('index.md', `---\nokf_version: "0.3"\n${extraYaml}---\n${body}`)
+   addDirectoryPrefixes(dirs, 'index.md')
 }
 
 /** Conversion step from OKF v0.2 to OKF v0.3. */
@@ -419,11 +548,13 @@ export const v0_2ToV0_3: OkfConversionInterface = {
       _ctx: OkfActionContextInterface
    ): OkfFindingInterface[] {
       const findings: OkfFindingInterface[] = []
-      rewritePaths(files, findings)
-      checkVerifications(files, findings)
-      cleanSubdirectoryIndexes(files, findings)
-      cleanLogs(files, findings)
-      updateRootIndex(files, options, findings)
+      const dirs = buildDirectorySet(files)
+      const malformed = collectMalformedFrontmatter(files, findings)
+      rewritePaths(files, dirs, malformed, findings)
+      checkVerifications(files, malformed, findings)
+      cleanSubdirectoryIndexes(files, dirs, malformed, findings)
+      cleanLogs(files, malformed, findings)
+      updateRootIndex(files, dirs, options, malformed, findings)
       return findings
    },
 }

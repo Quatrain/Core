@@ -14,10 +14,13 @@ import {
 } from '../types'
 import { okfV0_2 } from '../versions/v0_2'
 
+const FRONTMATTER_START_RE = /^\ufeff?---\r?\n/
 const VERSION_LINE_RE = /^(\s*okf_version\s*:\s*)(?:["']0\.1["']|0\.1)(\s*(?:#.*)?\r?)$/
+const MALFORMED_FRONTMATTER_MESSAGE =
+   'frontmatter cannot be parsed: file left unchanged, fix it and convert again'
 
 function replaceRootVersionToV0_2(text: string): string {
-   if (!/^\ufeff?---\r?\n/.test(text)) {
+   if (!FRONTMATTER_START_RE.test(text)) {
       return text
    }
    const lines = text.split('\n')
@@ -53,6 +56,14 @@ export const v0_1ToV0_2: OkfConversionInterface = {
             document = okfV0_2.parse(text)
          } catch (error) {
             if (error instanceof OkfFormatError) {
+               if (FRONTMATTER_START_RE.test(text)) {
+                  findings.push({
+                     code: 'C006',
+                     level: 'error',
+                     file: path,
+                     message: MALFORMED_FRONTMATTER_MESSAGE,
+                  })
+               }
                continue
             }
             throw error
@@ -82,6 +93,14 @@ export const v0_1ToV0_2: OkfConversionInterface = {
          } catch (error) {
             if (!(error instanceof OkfFormatError)) {
                throw error
+            }
+            if (FRONTMATTER_START_RE.test(rootIndex)) {
+               findings.push({
+                  code: 'C006',
+                  level: 'error',
+                  file: 'index.md',
+                  message: MALFORMED_FRONTMATTER_MESSAGE,
+               })
             }
          }
       }

@@ -1,12 +1,15 @@
-import { MigrationError } from './MigrationError'
+import { isEngineError } from './MigrationError'
 
 const URL_USER_PASS_PATTERN =
    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s?#@:]*):([^/\s?#@]*)@/g
 
 const URL_TOKEN_PATTERN = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s?#@:]+)@/g
 
+const AUTH_SCHEME_PATTERN =
+   /\b(Bearer|Basic)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s;&"']+)/gi
+
 const SECRET_KV_PATTERN =
-   /\b(password|pwd|passwd|secret|token|apikey|api_key)(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;)}\]]+)/gi
+   /\b(password|pwd|passwd|secret|token|apikey|api_key)(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s;&]+)/gi
 
 const ERROR_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/
 
@@ -14,7 +17,8 @@ const ERROR_CODE_PATTERN = /^[A-Za-z0-9_]{1,32}$/
 
 /**
  * Redacts credentials and secret values from an error or diagnostic message.
- * Masks URL userinfo (`scheme://user:password@host` and `scheme://token@host`)
+ * Masks URL userinfo (`scheme://user:password@host` and `scheme://token@host`),
+ * `Bearer`/`Basic` authorization credentials (with or without `Authorization:`),
  * and sensitive `key=value` / `key: value` pairs (`password`, `pwd`, `passwd`,
  * `secret`, `token`, `apikey`, `api_key`, case-insensitive).
  *
@@ -25,18 +29,19 @@ export function sanitizeMessage(message: string): string {
    return message
       .replace(URL_USER_PASS_PATTERN, '$1$2:***@')
       .replace(URL_TOKEN_PATTERN, '$1***@')
+      .replace(AUTH_SCHEME_PATTERN, '$1 ***')
       .replace(SECRET_KV_PATTERN, '$1$2***')
 }
 
 /**
  * Describes an external error without its message: class name and driver code only.
- * For `MigrationError` instances, preserves the engine-owned message after sanitization.
+ * Preserves the sanitized message only for engine-created `MigrationError` instances.
  *
  * @param error - Unknown thrown value to describe.
- * @returns Safe error description containing only allow-listed class name and optional driver code, or `'non-error value'`.
+ * @returns Safe error description containing only allow-listed class name and optional code, or `'non-error value'`.
  */
 export function describeError(error: unknown): string {
-   if (error instanceof MigrationError) {
+   if (isEngineError(error)) {
       return sanitizeMessage(error.message)
    }
    if (!(error instanceof Error)) {

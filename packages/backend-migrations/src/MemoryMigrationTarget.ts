@@ -1,4 +1,4 @@
-import { MigrationError } from './MigrationError'
+import { engineError } from './MigrationError'
 import type {
    AppliedMigrationInterface,
    ApplyOptionsInterface,
@@ -79,7 +79,7 @@ export class MemoryMigrationTarget implements MigrationTargetInterface {
                (target._locks.has(key) && target._locks.get(key) !== ownerId)
             ) {
                if (Date.now() >= deadline) {
-                  throw new MigrationError(
+                  throw engineError(
                      'M008',
                      `Migration lock '${key}' could not be acquired within ${timeoutMs}ms`
                   )

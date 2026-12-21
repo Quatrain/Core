@@ -1,4 +1,4 @@
-import { MigrationError } from './MigrationError'
+import { engineError, isEngineError, MigrationError } from './MigrationError'
 import { describeError, sanitizeMessage } from './sanitize'
 
 describe('sanitizeMessage', () => {
@@ -55,6 +55,45 @@ describe('sanitizeMessage', () => {
          'connect failed: postgres://app:***@db.example.org:5432/acme password=***'
       )
       expect(output).not.toContain('s3cret')
+   })
+
+   it('redacts Authorization Bearer/Basic headers and bare tokens case-insensitively', () => {
+      expect(sanitizeMessage('Authorization: Bearer tok123')).toBe(
+         'Authorization: Bearer ***'
+      )
+      expect(sanitizeMessage('authorization: bearer tok123')).toBe(
+         'authorization: bearer ***'
+      )
+      expect(sanitizeMessage('Authorization: Basic dXNlcjpwYXNz==')).toBe(
+         'Authorization: Basic ***'
+      )
+      expect(sanitizeMessage('authorization: basic dXNlcjpwYXNz==')).toBe(
+         'authorization: basic ***'
+      )
+      expect(sanitizeMessage('Bearer tok123')).toBe('Bearer ***')
+      expect(sanitizeMessage('Basic dXNlcjpwYXNz==')).toBe('Basic ***')
+      expect(
+         sanitizeMessage('Authorization: Bearer tok123 password=abc,def')
+      ).toBe('Authorization: Bearer *** password=***')
+   })
+
+   it('redacts unquoted secret values including commas up to whitespace, semicolon, ampersand, or EOL', () => {
+      expect(sanitizeMessage('password=abc,def')).toBe('password=***')
+      expect(sanitizeMessage('password=abc,def; host=db.example.org')).toBe(
+         'password=***; host=db.example.org'
+      )
+      expect(sanitizeMessage('password=abc,def&user=app')).toBe(
+         'password=***&user=app'
+      )
+      expect(sanitizeMessage('password=abc,def\nnext=ok')).toBe(
+         'password=***\nnext=ok'
+      )
+      expect(
+         sanitizeMessage('token="quoted,secret;with&chars" host=db.example.org')
+      ).toBe('token=*** host=db.example.org')
+      expect(
+         sanitizeMessage("secret='single,quoted;val&1' host=db.example.org")
+      ).toBe('secret=*** host=db.example.org')
    })
 
    it('leaves ordinary messages without secrets unchanged', () => {
@@ -114,14 +153,34 @@ describe('describeError', () => {
       expect(describeError(undefined)).toBe('non-error value')
    })
 
-   it('keeps the sanitized message for MigrationError', () => {
-      const err = new MigrationError(
+   it('keeps the sanitized message only for engine-created MigrationError', () => {
+      const err = engineError(
          'M008',
          'Lock failed for postgres://app:s3cret@db.example.org/acme'
       )
+      expect(isEngineError(err)).toBe(true)
       const result = describeError(err)
 
-      expect(result).toContain('[MIG] Lock failed for postgres://app:***@db.example.org/acme')
+      expect(result).toContain(
+         '[MIG] Lock failed for postgres://app:***@db.example.org/acme'
+      )
       expect(result).not.toContain('s3cret')
+   })
+
+   it('redacts externally constructed MigrationError to class name and code', () => {
+      const err = new MigrationError(
+         'M012',
+         'Authorization: Bearer tok123 password=abc,def'
+      )
+      expect(isEngineError(err)).toBe(false)
+      expect(isEngineError(new Error('plain'))).toBe(false)
+      expect(isEngineError(null)).toBe(false)
+
+      const result = describeError(err)
+
+      expect(result).toBe('MigrationError (M012)')
+      expect(result).not.toContain('tok123')
+      expect(result).not.toContain('abc')
+      expect(result).not.toContain('def')
    })
 })

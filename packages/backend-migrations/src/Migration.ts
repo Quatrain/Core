@@ -1,5 +1,5 @@
 import { Core } from '@quatrain/core'
-import { MigrationError } from './MigrationError'
+import { engineError } from './MigrationError'
 import type {
    MigrationLoaderInterface,
    MigrationTargetInterface,
@@ -74,14 +74,14 @@ export class Migration extends Core {
    static getTarget(alias?: string): MigrationTargetInterface {
       const resolvedAlias = alias ?? this.defaultTarget
       if (!resolvedAlias) {
-         throw new MigrationError(
+         throw engineError(
             'M006',
             'No default migration target is registered'
          )
       }
       const target = this._targets.get(resolvedAlias)
       if (!target) {
-         throw new MigrationError(
+         throw engineError(
             'M006',
             `Unknown migration target '${resolvedAlias}'`
          )

@@ -365,4 +365,42 @@ describe('discoverMigrations', () => {
          'loader returned an invalid migration: checksum'
       )
    })
+
+   it('reports M012 and skips the file when a getter on the loaded migration throws', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(): Promise<MigrationInterface> {
+            return {
+               get version(): string {
+                  throw new Error('boom password=x')
+               },
+               name: 'create_widgets',
+               kind: 'test',
+               checksum: '0'.repeat(64),
+               transactional: true,
+               async up(): Promise<void> {
+                  return undefined
+               },
+            }
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         '{}'
+      )
+
+      const result = await discoverMigrations(tempDir)
+
+      expect(result.migrations).toEqual([])
+      expect(result.findings).toHaveLength(1)
+      expect(result.findings[0].code).toBe('M012')
+      expect(result.findings[0].level).toBe('error')
+      expect(result.findings[0].file).toBe('20261216000001_create_widgets.test')
+      expect(result.findings[0].message).toContain('Error')
+      expect(result.findings[0].message).not.toContain('boom')
+      expect(result.findings[0].message).not.toContain('password=x')
+   })
 })

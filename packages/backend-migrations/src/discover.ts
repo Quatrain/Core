@@ -5,6 +5,7 @@ import { Migration } from './Migration'
 import { describeError, sanitizeMessage } from './sanitize'
 import type {
    FindingInterface,
+   MigrationContextInterface,
    MigrationInterface,
    MigrationLoaderInterface,
 } from './types'
@@ -13,50 +14,63 @@ const MIGRATION_FILE_PATTERN = /^(\d+)_([^.]+)\.(.+)$/
 const CHECKSUM_PATTERN = /^[0-9a-f]{64}$/
 
 /**
- * Validates the runtime shape of an object returned by a migration loader.
+ * Validates the runtime shape of an object returned by a migration loader and
+ * snapshots its metadata into a plain `MigrationInterface` so getters are only
+ * evaluated once inside the protected loader block.
  *
  * @param value - Unknown value returned by `loader.load`.
- * @returns Name of the first invalid field, or `undefined` when valid.
+ * @returns Validated `MigrationInterface`, or the name of the first invalid field.
  */
-const validateLoadedMigration = (value: unknown): string | undefined => {
+const validateLoadedMigration = (
+   value: unknown
+): MigrationInterface | string => {
    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
       return 'object'
    }
    const candidate = value as Record<string, unknown>
-   if (typeof candidate.version !== 'string') {
+   const version = candidate.version
+   if (typeof version !== 'string') {
       return 'version'
    }
-   if (typeof candidate.name !== 'string') {
+   const name = candidate.name
+   if (typeof name !== 'string') {
       return 'name'
    }
-   if (typeof candidate.kind !== 'string') {
+   const kind = candidate.kind
+   if (typeof kind !== 'string') {
       return 'kind'
    }
-   if (
-      typeof candidate.checksum !== 'string' ||
-      !CHECKSUM_PATTERN.test(candidate.checksum)
-   ) {
+   const checksum = candidate.checksum
+   if (typeof checksum !== 'string' || !CHECKSUM_PATTERN.test(checksum)) {
       return 'checksum'
    }
-   if (typeof candidate.transactional !== 'boolean') {
+   const transactional = candidate.transactional
+   if (typeof transactional !== 'boolean') {
       return 'transactional'
    }
-   if (typeof candidate.up !== 'function') {
+   const up = candidate.up
+   if (typeof up !== 'function') {
       return 'up'
    }
-   if (
-      candidate.target !== undefined &&
-      typeof candidate.target !== 'string'
-   ) {
+   const target = candidate.target
+   if (target !== undefined && typeof target !== 'string') {
       return 'target'
    }
-   if (
-      candidate.supportsDryRun !== undefined &&
-      typeof candidate.supportsDryRun !== 'boolean'
-   ) {
+   const supportsDryRun = candidate.supportsDryRun
+   if (supportsDryRun !== undefined && typeof supportsDryRun !== 'boolean') {
       return 'supportsDryRun'
    }
-   return undefined
+   return {
+      version,
+      name,
+      kind,
+      checksum,
+      transactional,
+      ...(target !== undefined ? { target } : {}),
+      ...(supportsDryRun !== undefined ? { supportsDryRun } : {}),
+      up: (context: MigrationContextInterface): Promise<void> =>
+         (up as MigrationInterface['up']).call(candidate, context),
+   }
 }
 
 /**
@@ -175,9 +189,10 @@ export async function discoverMigrations(
       }
       const content = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
 
-      let rawMigration: unknown
+      let validated: MigrationInterface | string
       try {
-         rawMigration = await loader.load(entry.name, content)
+         const rawMigration = await loader.load(entry.name, content)
+         validated = validateLoadedMigration(rawMigration)
       } catch (err) {
          const detail = describeError(err)
          findings.push({
@@ -191,20 +206,19 @@ export async function discoverMigrations(
          continue
       }
 
-      const invalidField = validateLoadedMigration(rawMigration)
-      if (invalidField !== undefined) {
+      if (typeof validated === 'string') {
          findings.push({
             code: 'M012',
             level: 'error',
             file: entry.name,
             message: sanitizeMessage(
-               `loader returned an invalid migration: ${invalidField}`
+               `loader returned an invalid migration: ${validated}`
             ),
          })
          continue
       }
 
-      const migration = rawMigration as MigrationInterface
+      const migration = validated
 
       if (
          migration.version !== expectedVersion ||

@@ -45,7 +45,8 @@ if (report.exitCode !== 0) {
 Exit codes: `0` on success (including warnings and info findings), `1` on runtime or validation
 error, `2` on discovery, configuration, target availability, or tracking-store error.
 
-Findings and logs never contain raw external error messages, only the error class and driver code.
+Only messages created by the engine are shown in findings and logs; external errors show only their
+class and code.
 
 | Code | Level | Exit code | Meaning |
 |---|---|---|---|

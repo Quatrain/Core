@@ -4,6 +4,7 @@ import * as path from 'node:path'
 import { migrationChecksum } from './checksum'
 import { MemoryMigrationTarget } from './MemoryMigrationTarget'
 import { Migration } from './Migration'
+import { MigrationError } from './MigrationError'
 import { MigrationRunner } from './MigrationRunner'
 import type {
    MigrationContextInterface,
@@ -1112,5 +1113,193 @@ describe('MigrationRunner', () => {
       expect(finding?.message).not.toContain('def')
       expect(inner.records.map((r) => r.version)).toEqual(['20261216000001'])
       expect(inner.state).toEqual({ widget: 'committed' })
+   })
+
+   it('treats externally thrown MigrationError as external and keeps engine error messages', async () => {
+      const secrets = ['tok123', 'abc', 'def']
+      const assertNoSecrets = (
+         findings: Array<{ message: string }>,
+         errorCalls: unknown[][],
+         warnCalls: unknown[][],
+         infoCalls: unknown[][]
+      ): void => {
+         for (const finding of findings) {
+            for (const secret of secrets) {
+               expect(finding.message).not.toContain(secret)
+            }
+         }
+         for (const calls of [errorCalls, warnCalls, infoCalls]) {
+            for (const call of calls) {
+               for (const arg of call) {
+                  const text = String(arg)
+                  for (const secret of secrets) {
+                     expect(text).not.toContain(secret)
+                  }
+               }
+            }
+         }
+      }
+
+      const runner = new MigrationRunner()
+      const errorSpy = jest.spyOn(Migration, 'error')
+      const warnSpy = jest.spyOn(Migration, 'warn')
+      const infoSpy = jest.spyOn(Migration, 'info')
+
+      try {
+         // 1. Loader throws external MigrationError
+         Migration.clearLoaders()
+         Migration.addLoader({
+            accepts(filePath: string): boolean {
+               return filePath.endsWith('.test')
+            },
+            async load(): Promise<MigrationInterface> {
+               throw new MigrationError(
+                  'M012',
+                  'Authorization: Bearer tok123 password=abc,def'
+               )
+            },
+         })
+         await fs.writeFile(
+            path.join(tempDir, '20261216000001_ext_mig_error.test'),
+            '{}'
+         )
+
+         const loaderReport = await runner.run({ directory: tempDir })
+         expect(loaderReport.exitCode).toBe(2)
+         const loaderFinding = loaderReport.findings.find(
+            (f) => f.code === 'M012'
+         )
+         expect(loaderFinding?.message).toContain('MigrationError (M012)')
+         assertNoSecrets(
+            loaderReport.findings,
+            errorSpy.mock.calls,
+            warnSpy.mock.calls,
+            infoSpy.mock.calls
+         )
+
+         // 2. Target applyAndRecord throws external MigrationError
+         errorSpy.mockClear()
+         warnSpy.mockClear()
+         infoSpy.mockClear()
+         Migration.clearLoaders()
+         Migration.clearTargets()
+         const innerTarget = new MemoryMigrationTarget()
+         Migration.addTarget(
+            {
+               async withSession<T>(
+                  fn: (session: MigrationSessionInterface) => Promise<T>
+               ): Promise<T> {
+                  return innerTarget.withSession(async (session) =>
+                     fn({
+                        ...session,
+                        async applyAndRecord(): Promise<never> {
+                           throw new MigrationError(
+                              'M012',
+                              'Authorization: Bearer tok123 password=abc,def'
+                           )
+                        },
+                     })
+                  )
+               },
+            },
+            'primary'
+         )
+         Migration.addLoader(createTestLoader(targets, 'primary'))
+
+         const applyReport = await runner.run({ directory: tempDir })
+         expect(applyReport.exitCode).toBe(1)
+         const applyFinding = applyReport.findings.find(
+            (f) => f.code === 'M001'
+         )
+         expect(applyFinding?.message).toContain('MigrationError (M012)')
+         assertNoSecrets(
+            applyReport.findings,
+            errorSpy.mock.calls,
+            warnSpy.mock.calls,
+            infoSpy.mock.calls
+         )
+
+         // 3. Engine error (unknown target alias M006) keeps its own message with alias
+         await fs.writeFile(
+            path.join(tempDir, '20261216000001_ext_mig_error.test'),
+            JSON.stringify({ target: 'unknown_alias' })
+         )
+         const engineReport = await runner.run({ directory: tempDir })
+         expect(engineReport.exitCode).toBe(2)
+         const engineFinding = engineReport.findings.find(
+            (f) => f.code === 'M006'
+         )
+         expect(engineFinding?.message).toContain('unknown_alias')
+      } finally {
+         errorSpy.mockRestore()
+         warnSpy.mockRestore()
+         infoSpy.mockRestore()
+      }
+   })
+
+   it('resolves with M012 and exit 2 without leaking secrets when a loaded migration getter throws', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(): Promise<MigrationInterface> {
+            return {
+               get version(): string {
+                  throw new Error('boom password=x')
+               },
+               name: 'getter_boom',
+               kind: 'test',
+               checksum: '0'.repeat(64),
+               transactional: true,
+               async up(): Promise<void> {
+                  return undefined
+               },
+            }
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_getter_throws.test'),
+         '{}'
+      )
+
+      const errorSpy = jest.spyOn(Migration, 'error')
+      const warnSpy = jest.spyOn(Migration, 'warn')
+      const infoSpy = jest.spyOn(Migration, 'info')
+
+      try {
+         const runner = new MigrationRunner()
+         const report = await runner.run({ directory: tempDir })
+
+         expect(report.exitCode).toBe(2)
+         expect(report.applied).toEqual([])
+         expect(report.findings).toHaveLength(1)
+         expect(report.findings[0].code).toBe('M012')
+         expect(report.findings[0].level).toBe('error')
+         expect(report.findings[0].file).toBe(
+            '20261216000001_getter_throws.test'
+         )
+         for (const finding of report.findings) {
+            expect(finding.message).not.toContain('boom')
+            expect(finding.message).not.toContain('password=x')
+         }
+         for (const calls of [
+            errorSpy.mock.calls,
+            warnSpy.mock.calls,
+            infoSpy.mock.calls,
+         ]) {
+            for (const call of calls) {
+               for (const arg of call) {
+                  const text = String(arg)
+                  expect(text).not.toContain('boom')
+                  expect(text).not.toContain('password=x')
+               }
+            }
+         }
+      } finally {
+         errorSpy.mockRestore()
+         warnSpy.mockRestore()
+         infoSpy.mockRestore()
+      }
    })
 })

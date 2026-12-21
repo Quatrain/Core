@@ -169,6 +169,46 @@ contentHash('\nBody.\n')       // 'sha256:…', via @noble/hashes: same result i
 
 The `core okf` command options (`--strict`, producer) come with the CLI.
 
+## Convert a bundle to a newer version
+
+`OkfContent.convert` brings a bundle to a newer OKF version through adjacent steps (`0.1→0.2→0.3`). It returns a plan, so a dry run costs nothing; nothing is written until `applyPlan`. Version 0.1 is read through conversion only.
+
+```typescript
+const fs = new MemoryBundleFileSystem(files)          // or any BundleFileSystemInterface
+const plan = await OkfContent.convert(fs, {
+   to: '0.3',                                         // default: the latest supported version
+   root: { title: 'Acme knowledge', license: 'CC-BY-4.0' },
+}, { by: 'agent/converter-1', now: new Date() })
+for (const finding of plan.findings) {
+   console.log(finding.code, finding.file, finding.message)
+}
+await OkfContent.applyPlan(fs, plan)
+```
+
+- **0.1 → 0.2:** `timestamp` becomes `generated: { by, at }`. Leftovers (a body `# Citations` list, a timestamp that is not a date) are reported as `C002`. A bundle that does not declare `okf_version: "0.1"` is converted from 0.1 with `from: '0.1'`.
+- **0.2 → 0.3:**
+  - path fields and link targets (including images `![alt](path)` and reference definitions `[ref]: path` on prose lines) now resolve from the file's directory. A value that only resolves from the bundle root becomes `/value`; a value that escapes the bundle is kept and reported (`C007`); a value that resolves nowhere is kept and reported (`C001`);
+  - concepts whose verifications are no longer current are listed (`I204`), for a person to verify again;
+  - frontmatter leaves sub-directory `index.md` files (its title and description move to the parent index entry, `C003`) and `log.md` files (`C005`);
+  - the root `index.md` gets `okf_version: "0.3"`; existing `title`, `description` and `license` are kept, values passed in `root` replace them, and each one still missing is reported (`C004`). Nothing is invented.
+- Concepts changed by the conversion get a new content hash (unless `contentHash: false`).
+- `applyPlan` refuses a plan that contains `C006` or `C010` findings without writing any file.
+- `C008` and `C009` leave the sub-directory index unchanged: merge its metadata into the parent entry by hand; `validate` reports the leftover frontmatter (`E004`) until then.
+- Converting again gives an empty plan.
+
+| Code | Level | Meaning |
+|---|---|---|
+| C001 | warning | path or link resolves nowhere: fix by hand |
+| C002 | warning | 0.1 → 0.2 left something for a person |
+| C003 | info | sub-directory index frontmatter moved to the parent entry |
+| C004 | warning | root metadata not provided |
+| C005 | info | `log.md` frontmatter removed |
+| C006 | error | frontmatter cannot be parsed: file left unchanged, fix it and convert again |
+| C007 | warning | path or link escapes the bundle: fix by hand |
+| C008 | warning | parent index entry has content the converter would overwrite: move title and description by hand |
+| C009 | warning | sub-directory `index.md` has metadata the converter cannot move to the parent entry: move it by hand |
+| C010 | error | root `okf_version` could not be updated: set it to `"0.2"` by hand and convert again |
+
 ## Licence
 
 AGPL-3.0-only. Rules ported from the upstream reference validator (Apache-2.0): see `NOTICE`.

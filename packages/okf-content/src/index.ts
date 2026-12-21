@@ -10,3 +10,4 @@ export { relativePath, rebaseValue, referencedPaths } from './operations/referen
 export * from './OkfContent'
 export * from './hash/sha256'
 export * from './hash/contentHash'
+export * from './conversions'

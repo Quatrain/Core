@@ -445,7 +445,12 @@ function updateParentIndexEntry(
 
    let nextBody = lines.join('\n')
    if (!updated) {
-      nextBody = nextBody === '' ? `${newBullet}\n` : `${nextBody.replace(/\n*$/, '\n')}${newBullet}\n`
+      if (nextBody === '') {
+         const sep = parentHead !== '' && !parentHead.endsWith('\n') ? '\n' : ''
+         nextBody = `${sep}${newBullet}\n`
+      } else {
+         nextBody = `${nextBody.replace(/\n*$/, '\n')}${newBullet}\n`
+      }
    }
    files.set(parentIndex, parentHead + nextBody)
    return true
@@ -473,6 +478,21 @@ function cleanSubdirectoryIndexes(
          if (!(error instanceof OkfFormatError)) {
             throw error
          }
+      }
+      const unmovableKeys = Object.entries(meta)
+         .filter(
+            ([key, value]) =>
+               (key !== 'title' && key !== 'description') || typeof value !== 'string'
+         )
+         .map(([key]) => key)
+      if (unmovableKeys.length > 0) {
+         findings.push({
+            code: 'C009',
+            level: 'warning',
+            file,
+            message: `the sub-directory index.md has metadata the converter cannot move to the parent entry (${unmovableKeys.join(', ')}); move it by hand`,
+         })
+         continue
       }
       const title =
          typeof meta.title === 'string' && meta.title.trim() !== '' ? meta.title.trim() : undefined

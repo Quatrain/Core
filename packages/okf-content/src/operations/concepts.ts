@@ -199,20 +199,20 @@ export async function deprecateConcept(
 /**
  * Writes a plan.
  *
- * @throws {Error} When the plan contains `C006` findings or a file changed since the plan
- *    was made; nothing is written then.
+ * @throws {Error} When the plan contains `C006` or `C010` findings or a file changed since
+ *    the plan was made; nothing is written then.
  */
 export async function applyPlan(fs: BundleFileSystemInterface, plan: OkfPlanInterface): Promise<void> {
-   const unparsed = [
+   const blocking = [
       ...new Set(
          plan.findings
-            .filter((finding) => finding.code === 'C006')
+            .filter((finding) => finding.code === 'C006' || finding.code === 'C010')
             .map((finding) => finding.file ?? '<unknown>')
       ),
    ]
-   if (unparsed.length > 0) {
+   if (blocking.length > 0) {
       throw new Error(
-         `the conversion left files it could not parse (${unparsed.join(', ')}); fix them and convert again`
+         `the conversion left blocking findings (C006/C010) on files (${blocking.join(', ')}); fix them and convert again`
       )
    }
    for (const change of plan.changes) {

@@ -1136,3 +1136,146 @@ describe('preservation', () => {
       expect(changedPaths.has('references/schema.sql')).toBe(false)
    })
 })
+
+describe('round 4', () => {
+   it.each([
+      {
+         label: 'extra key x-acme-owner',
+         frontmatter: 'title: Sub\nx-acme-owner: data-team',
+         expectedKey: 'x-acme-owner',
+      },
+      {
+         label: 'list title',
+         frontmatter: 'title: [a, b]',
+         expectedKey: 'title',
+      },
+      {
+         label: 'numeric title',
+         frontmatter: 'title: 42',
+         expectedKey: 'title',
+      },
+   ])(
+      'reports C009 and leaves sub-index and parent index unchanged for $label',
+      async ({ frontmatter, expectedKey }) => {
+         const files: Record<string, string> = {
+            'index.md': [
+               '---',
+               'okf_version: "0.2"',
+               'title: Acme',
+               'description: Acme docs.',
+               'license: CC-BY-4.0',
+               '---',
+               '',
+               '# Contents',
+               '',
+               '* [tables](tables/)',
+               '',
+            ].join('\n'),
+            'tables/index.md': ['# Tables', '', '* [sub](sub/)', ''].join('\n'),
+            'tables/sub/index.md': `---\n${frontmatter}\n---\n\n# Sub\n`,
+         }
+         const fs = new MemoryBundleFileSystem(files)
+         const plan = await OkfContent.convert(fs, { to: '0.3' }, CTX)
+
+         expect(plan.changes.find((c) => c.path === 'tables/sub/index.md')).toBeUndefined()
+         expect(plan.changes.find((c) => c.path === 'tables/index.md')).toBeUndefined()
+         expect(plan.findings.filter((f) => f.code === 'C003')).toEqual([])
+
+         const c009 = plan.findings.filter((f) => f.code === 'C009')
+         expect(c009.length).toBe(1)
+         expect(c009[0].level).toBe('warning')
+         expect(c009[0].file).toBe('tables/sub/index.md')
+         expect(c009[0].message).toContain(expectedKey)
+      }
+   )
+
+   it('inserts a newline before an appended bullet when parent root frontmatter ends at EOF', async () => {
+      const files: Record<string, string> = {
+         'index.md': '---\nokf_version: "0.2"\n---',
+         'tables/index.md': ['---', 'title: Tables', '---', '', '# Tables', ''].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Acme docs.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      const targetFs = new MemoryBundleFileSystem(files)
+      await OkfContent.applyPlan(targetFs, plan)
+
+      const rootIndex = await targetFs.read('index.md')
+      expect(rootIndex).toContain('\n---\n* [Tables](tables/)\n')
+
+      const parsed = okfV0_3.parse(rootIndex)
+      expect(parsed.frontmatter.okf_version).toBe('0.3')
+      expect(parsed.frontmatter.title).toBe('Acme')
+      expect(parsed.frontmatter.description).toBe('Acme docs.')
+      expect(parsed.frontmatter.license).toBe('CC-BY-4.0')
+      expect(parsed.body).toBe('* [Tables](tables/)\n')
+   })
+
+   it('updates quoted top-level okf_version in 0.1 -> 0.2 while keeping key quoting', async () => {
+      const doubleQuotedFiles: Record<string, string> = {
+         'index.md': '---\n"okf_version": "0.1"\ntitle: Acme\n---\n\n# Contents\n',
+      }
+      const doublePlan = await OkfContent.convert(
+         new MemoryBundleFileSystem(doubleQuotedFiles),
+         { to: '0.2' },
+         CTX
+      )
+      expect(doublePlan.findings.filter((f) => f.code === 'C010')).toEqual([])
+      const doubleTarget = new MemoryBundleFileSystem(doubleQuotedFiles)
+      await OkfContent.applyPlan(doubleTarget, doublePlan)
+      expect(await doubleTarget.read('index.md')).toBe(
+         '---\n"okf_version": "0.2"\ntitle: Acme\n---\n\n# Contents\n'
+      )
+
+      const singleQuotedFiles: Record<string, string> = {
+         'index.md': "---\n'okf_version': 0.1\ntitle: Acme\n---\n\n# Contents\n",
+      }
+      const singlePlan = await OkfContent.convert(
+         new MemoryBundleFileSystem(singleQuotedFiles),
+         { to: '0.2' },
+         CTX
+      )
+      expect(singlePlan.findings.filter((f) => f.code === 'C010')).toEqual([])
+      const singleTarget = new MemoryBundleFileSystem(singleQuotedFiles)
+      await OkfContent.applyPlan(singleTarget, singlePlan)
+      expect(await singleTarget.read('index.md')).toBe(
+         "---\n'okf_version': \"0.2\"\ntitle: Acme\n---\n\n# Contents\n"
+      )
+   })
+
+   it('reports C010, leaves index.md unchanged, and causes applyPlan to refuse on a flow-mapping root', async () => {
+      const files: Record<string, string> = {
+         'index.md': '---\n{okf_version: 0.1}\n---\n\n# Contents\n',
+         'tables/orders.md': [
+            '---',
+            'type: Table',
+            'title: Orders',
+            'timestamp: "2026-01-05T10:00:00Z"',
+            '---',
+            '',
+            'Orders.',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(fs, { to: '0.2' }, CTX)
+
+      expect(plan.changes.find((c) => c.path === 'index.md')).toBeUndefined()
+      const c010 = plan.findings.filter((f) => f.code === 'C010')
+      expect(c010.length).toBe(1)
+      expect(c010[0].level).toBe('error')
+      expect(c010[0].file).toBe('index.md')
+      expect(c010[0].message).toBe(
+         'okf_version could not be updated; set it to "0.2" by hand and convert again'
+      )
+
+      const targetFs = new MemoryBundleFileSystem(files)
+      await expect(OkfContent.applyPlan(targetFs, plan)).rejects.toThrow(/C010/)
+      expect(await targetFs.read('index.md')).toBe(files['index.md'])
+      expect(await targetFs.read('tables/orders.md')).toBe(files['tables/orders.md'])
+   })
+})

@@ -16,13 +16,16 @@ import { okfV0_2 } from '../versions/v0_2'
 
 const FRONTMATTER_START_RE = /^\ufeff?---[ \t]*\r?\n/
 const FRONTMATTER_END_RE = /^---[ \t]*\r?$/
-const VERSION_LINE_RE = /^(okf_version\s*:\s*)(?:["']0\.1["']|0\.1)(\s*(?:#.*)?\r?)$/
+const VERSION_LINE_RE =
+   /^((?:okf_version|"okf_version"|'okf_version')\s*:\s*)(?:["']0\.1["']|0\.1)(\s*(?:#.*)?\r?)$/
 const MALFORMED_FRONTMATTER_MESSAGE =
    'frontmatter cannot be parsed: file left unchanged, fix it and convert again'
+const UNUPDATABLE_VERSION_MESSAGE =
+   'okf_version could not be updated; set it to "0.2" by hand and convert again'
 
-function replaceRootVersionToV0_2(text: string): string {
+function replaceRootVersionToV0_2(text: string): string | undefined {
    if (!FRONTMATTER_START_RE.test(text)) {
-      return text
+      return undefined
    }
    const lines = text.split('\n')
    for (let index = 1; index < lines.length; index += 1) {
@@ -31,10 +34,10 @@ function replaceRootVersionToV0_2(text: string): string {
       }
       if (VERSION_LINE_RE.test(lines[index])) {
          lines[index] = lines[index].replace(VERSION_LINE_RE, '$1"0.2"$2')
-         break
+         return lines.join('\n')
       }
    }
-   return lines.join('\n')
+   return undefined
 }
 
 /** Conversion step from OKF v0.1 to OKF v0.2. */
@@ -89,7 +92,17 @@ export const v0_1ToV0_2: OkfConversionInterface = {
                     ? declared
                     : undefined
             if (version === '0.1') {
-               files.set('index.md', replaceRootVersionToV0_2(rootIndex))
+               const updated = replaceRootVersionToV0_2(rootIndex)
+               if (updated === undefined) {
+                  findings.push({
+                     code: 'C010',
+                     level: 'error',
+                     file: 'index.md',
+                     message: UNUPDATABLE_VERSION_MESSAGE,
+                  })
+               } else {
+                  files.set('index.md', updated)
+               }
             }
          } catch (error) {
             if (!(error instanceof OkfFormatError)) {

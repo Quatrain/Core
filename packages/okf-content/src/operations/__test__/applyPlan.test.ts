@@ -77,4 +77,32 @@ describe('applyPlan', () => {
       expect(rootIndex).toContain('okf_version: "0.3"')
       expect(rootIndex).toContain('title: Acme')
    })
+
+   it('refuses a plan with C010 findings, names the file, and leaves the file system unchanged', async () => {
+      const files: Record<string, string> = {
+         'index.md': '---\n{okf_version: 0.1}\n---\n\n# Contents\n',
+         'tables/orders.md': [
+            '---',
+            'type: Table',
+            'title: Orders',
+            'timestamp: "2026-01-05T10:00:00Z"',
+            '---',
+            '',
+            'Orders.',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(fs, { to: '0.2' }, CTX)
+
+      expect(plan.findings.some((f) => f.code === 'C010' && f.file === 'index.md')).toBe(true)
+      expect(plan.changes.length).toBeGreaterThan(0)
+
+      await expect(OkfContent.applyPlan(fs, plan)).rejects.toThrow(/index\.md/)
+
+      expect(await fs.list()).toEqual(Object.keys(files).sort())
+      for (const [path, content] of Object.entries(files)) {
+         expect(await fs.read(path)).toBe(content)
+      }
+   })
 })

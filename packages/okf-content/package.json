@@ -28,6 +28,7 @@
     "typescript": "^5.2.2"
   },
   "dependencies": {
+    "@noble/hashes": "^1.8.0",
     "@quatrain/okf": "workspace:*",
     "yaml": "^2.4.0"
   },

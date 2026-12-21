@@ -51,7 +51,7 @@ const open = async (content = files()) => {
 describe('moveConcept', () => {
    it('moves a concept, rewrites its relative references and leaves a deprecated stub', async () => {
       const { fs, bundle } = await open()
-      const plan = await OkfContent.moveConcept(bundle, 'tables/orders', 'sales/orders', ctx)
+      const plan = await OkfContent.moveConcept(bundle, 'tables/orders', 'sales/orders', { ...ctx, contentHash: false })
       await OkfContent.applyPlan(fs, plan)
 
       const moved = await fs.read('sales/orders.md')

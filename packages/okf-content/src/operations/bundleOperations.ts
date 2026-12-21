@@ -12,7 +12,7 @@ import { bundleDirname, resolveBundleValue } from '../common/paths'
 import { OkfActionContextInterface, OkfFileChangeInterface, OkfFindingInterface, OkfPlanInterface } from '../types'
 import { parseTimestamp } from '../versions/v0_3/rules'
 import { proseLines } from '../versions/v0_3/validate'
-import { assertContext, assertNewConceptPath, requireConcept } from './concepts'
+import { applyContentHash, assertContext, assertNewConceptPath, requireConcept } from './concepts'
 import { LINK_RE, rebaseValue, referencedPaths } from './references'
 
 // ---- move -------------------------------------------------------------------
@@ -68,6 +68,7 @@ export async function moveConcept(
    rebaseFrontmatter(frontmatter, oldDir, newDir)
    concept.document.body = rebaseBody(concept.document.body, oldDir, newDir)
    const title = typeof frontmatter.title === 'string' ? frontmatter.title : baseName(target).replace(/\.md$/, '')
+   applyContentHash(concept.document, ctx)
    const stub: OkfDocumentInterface = {
       frontmatter: {
          type: concept.document.frontmatter.type,
@@ -78,6 +79,7 @@ export async function moveConcept(
       } as OkfFrontmatterInterface,
       body: `\nMoved to [${escapeLabel(title)}](/${encodePath(target)}).\n`,
    }
+   applyContentHash(stub, ctx)
    return {
       changes: [
          { path: target, before: null, after: bundle.module.serialize(concept.document) },

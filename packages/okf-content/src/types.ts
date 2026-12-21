@@ -144,3 +144,25 @@ export interface OkfDetectedVersionInterface {
    /** `false` when the root index has no `okf_version` and v0.2 is assumed. */
    declared: boolean
 }
+
+/** One adjacent conversion step. Never writes: works on an in-memory file map. */
+export interface OkfConversionInterface {
+   from: string
+   to: string
+   /** Rewrites `files` (bundle path -> text) in place and returns findings. */
+   convert(
+      files: Map<string, string>,
+      options: OkfConvertOptionsInterface,
+      ctx: OkfActionContextInterface
+   ): OkfFindingInterface[]
+}
+
+/** Options of `OkfContent.convert`. */
+export interface OkfConvertOptionsInterface {
+   /** Target version; default `Okf.latestVersion`. */
+   to?: string
+   /** Source version, overriding detection (for a bundle that does not declare 0.1). */
+   from?: string
+   /** Root metadata written by the 0.2 -> 0.3 step; never invented when missing. */
+   root?: { title?: string; description?: string; license?: string }
+}

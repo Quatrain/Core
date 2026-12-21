@@ -169,6 +169,39 @@ contentHash('\nBody.\n')       // 'sha256:…', via @noble/hashes: same result i
 
 The `core okf` command options (`--strict`, producer) come with the CLI.
 
+## Convert a bundle to a newer version
+
+`OkfContent.convert` brings a bundle to a newer OKF version through adjacent steps (`0.1→0.2→0.3`). It returns a plan, so a dry run costs nothing; nothing is written until `applyPlan`. Version 0.1 is read through conversion only.
+
+```typescript
+const fs = new MemoryBundleFileSystem(files)          // or any BundleFileSystemInterface
+const plan = await OkfContent.convert(fs, {
+   to: '0.3',                                         // default: the latest supported version
+   root: { title: 'Acme knowledge', license: 'CC-BY-4.0' },
+}, { by: 'agent/converter-1', now: new Date() })
+for (const finding of plan.findings) {
+   console.log(finding.code, finding.file, finding.message)
+}
+await OkfContent.applyPlan(fs, plan)
+```
+
+- **0.1 → 0.2:** `timestamp` becomes `generated: { by, at }`. Leftovers (a body `# Citations` list, a timestamp that is not a date) are reported as `C002`. A bundle that does not declare `okf_version: "0.1"` is converted from 0.1 with `from: '0.1'`.
+- **0.2 → 0.3:**
+  - path fields and link targets now resolve from the file's directory. A value that only resolves from the bundle root becomes `/value`; a value that resolves nowhere is kept and reported (`C001`);
+  - concepts whose verifications are no longer current are listed (`I204`), for a person to verify again;
+  - frontmatter leaves sub-directory `index.md` files (its title and description move to the parent index entry, `C003`) and `log.md` files (`C005`);
+  - the root `index.md` gets `okf_version: "0.3"` and the `title`, `description` and `license` you pass in `root`. Nothing is invented: each one missing is reported (`C004`).
+- Concepts changed by the conversion get a new content hash (unless `contentHash: false`).
+- Converting again gives an empty plan.
+
+| Code | Level | Meaning |
+|---|---|---|
+| C001 | warning | path or link resolves nowhere: fix by hand |
+| C002 | warning | 0.1 → 0.2 left something for a person |
+| C003 | info | sub-directory index frontmatter moved to the parent entry |
+| C004 | warning | root metadata not provided |
+| C005 | info | `log.md` frontmatter removed |
+
 ## Licence
 
 AGPL-3.0-only. Rules ported from the upstream reference validator (Apache-2.0): see `NOTICE`.

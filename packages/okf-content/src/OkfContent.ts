@@ -5,15 +5,17 @@
  */
 
 import { BundleFileSystemInterface, Okf, OkfFormatError, OkfProfileInterface, parseOkfDocument } from '@quatrain/okf'
-import { OkfBundle } from './bundle/OkfBundle'
+import { baseName, OkfBundle, OkfConceptFilterInterface } from './bundle/OkfBundle'
 import * as operations from './operations/concepts'
 import * as bundleOperations from './operations/bundleOperations'
+import { conversionChain } from './conversions'
 import { checkContentHash, OkfContentProfileInterface } from './hash/contentHash'
-import { OkfConceptFilterInterface } from './bundle/OkfBundle'
 import {
    OkfActionContextInterface,
    OkfContentVersionModuleInterface,
+   OkfConvertOptionsInterface,
    OkfDetectedVersionInterface,
+   OkfFileChangeInterface,
    OkfFindingInterface,
    OkfPlanInterface,
    OkfValidateOptionsInterface,
@@ -199,6 +201,96 @@ export class OkfContent extends Okf {
    /** Plans a sub-bundle from seed concepts. See `compose`. */
    static compose(bundle: OkfBundle, manifest: bundleOperations.OkfComposeManifestInterface): Promise<OkfPlanInterface> {
       return bundleOperations.compose(bundle, manifest)
+   }
+
+   /**
+    * Plans the conversion of a bundle to a newer OKF version (RFC-001 §5.3).
+    *
+    * Never writes to the source: returns a plan with the changed files and findings.
+    */
+   static async convert(
+      source: OkfBundle | BundleFileSystemInterface,
+      options: OkfConvertOptionsInterface = {},
+      ctx: OkfActionContextInterface
+   ): Promise<OkfPlanInterface> {
+      operations.assertContext(ctx)
+      const fs = source instanceof OkfBundle ? source.fs : source
+      let from: string
+      if (options.from !== undefined) {
+         from = options.from
+      } else if (source instanceof OkfBundle) {
+         from = source.version
+      } else {
+         let detected: string | undefined
+         if (await fs.exists('index.md')) {
+            try {
+               const declared = parseOkfDocument(await fs.read('index.md')).frontmatter.okf_version
+               if (declared === '0.1' || declared === 0.1) {
+                  detected = '0.1'
+               }
+            } catch (error) {
+               if (!(error instanceof OkfFormatError)) {
+                  throw error
+               }
+            }
+         }
+         from = detected ?? (await OkfContent.detectVersion(fs)).version
+      }
+
+      const target = options.to ?? Okf.latestVersion
+      const targetModule = OkfContent.module(target)
+      const chain = conversionChain(from, target)
+      if (chain.length === 0) {
+         return { changes: [], findings: [] }
+      }
+
+      const paths =
+         source instanceof OkfBundle
+            ? source.files
+            : (await fs.list()).filter((path) => !path.split('/').some((segment) => segment.startsWith('.')))
+      const originals = new Map<string, string>()
+      const files = new Map<string, string>()
+      for (const path of paths) {
+         const text = await fs.read(path)
+         originals.set(path, text)
+         files.set(path, text)
+      }
+
+      const findings: OkfFindingInterface[] = []
+      for (const step of chain) {
+         findings.push(...step.convert(files, options, ctx))
+      }
+
+      if (ctx.contentHash !== false) {
+         for (const [path, text] of files.entries()) {
+            if (text === originals.get(path) || !targetModule.isConceptFile(baseName(path))) {
+               continue
+            }
+            try {
+               const document = targetModule.parse(text)
+               if (typeof document.frontmatter.type !== 'string' || document.frontmatter.type.trim() === '') {
+                  continue
+               }
+               operations.applyContentHash(document, ctx)
+               files.set(path, targetModule.serialize(document))
+            } catch (error) {
+               if (!(error instanceof OkfFormatError)) {
+                  throw error
+               }
+            }
+         }
+      }
+
+      const allPaths = [...new Set([...originals.keys(), ...files.keys()])].sort()
+      const changes: OkfFileChangeInterface[] = []
+      for (const path of allPaths) {
+         const before = originals.has(path) ? originals.get(path)! : null
+         const after = files.has(path) ? files.get(path)! : null
+         if (before !== after) {
+            changes.push({ path, before, after })
+         }
+      }
+      return { changes, findings }
    }
 
    /** Writes a plan, refusing files changed since it was made. */

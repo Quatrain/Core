@@ -5,12 +5,11 @@ import * as path from 'node:path';
 interface PackageEntryInterface {
    dir: string;
    name: string;
-   version: string;
    description: string;
    kind: 'socle' | 'adapter' | 'library';
    socle: string | null;
    dependencies: string[];
-   tests: number;
+   hasTests: boolean;
    compliance: string[];
 }
 
@@ -96,36 +95,36 @@ describe('bin/package_map.js', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
    });
 
-   test('collects kinds, socle, internal dependencies, test counts, compliance flags and escaped descriptions', () => {
+   test('collects kinds, socle, internal dependencies, test presence, compliance flags and escaped descriptions', () => {
       const packages = collect(tmpRoot);
       expect(packages.map((pkg) => pkg.dir)).toEqual(['alpha', 'alpha-one', 'beta-lib']);
 
       const alpha = packages[0];
       expect(alpha.name).toBe('@quatrain/alpha');
-      expect(alpha.version).toBe('1.0.0');
+      expect('version' in alpha).toBe(false);
       expect(alpha.kind).toBe('socle');
       expect(alpha.socle).toBeNull();
       expect(alpha.dependencies).toEqual([]);
-      expect(alpha.tests).toBe(0);
+      expect(alpha.hasTests).toBe(false);
       expect(alpha.compliance).toEqual([]);
       expect(alpha.description).toBe('Alpha socle \\| core capability.');
 
       const alphaOne = packages[1];
       expect(alphaOne.name).toBe('@quatrain/alpha-one');
-      expect(alphaOne.version).toBe('1.1.0');
+      expect('version' in alphaOne).toBe(false);
       expect(alphaOne.kind).toBe('adapter');
       expect(alphaOne.socle).toBe('alpha');
       expect(alphaOne.dependencies).toEqual(['alpha']);
-      expect(alphaOne.tests).toBe(1);
+      expect(alphaOne.hasTests).toBe(true);
       expect(alphaOne.compliance).toEqual([]);
 
       const betaLib = packages[2];
       expect(betaLib.name).toBe('@quatrain/beta-lib');
-      expect(betaLib.version).toBe('0.2.0');
+      expect('version' in betaLib).toBe(false);
       expect(betaLib.kind).toBe('library');
       expect(betaLib.socle).toBeNull();
       expect(betaLib.dependencies).toEqual([]);
-      expect(betaLib.tests).toBe(0);
+      expect(betaLib.hasTests).toBe(false);
       expect(betaLib.compliance).toEqual([
          'license: MIT',
          'missing files whitelist',
@@ -145,7 +144,16 @@ describe('bin/package_map.js', () => {
       expect(firstRender).toContain('category: quatrain-core');
       expect(firstRender).toContain('status: stable');
       expect(firstRender).toContain('generated: { by: tool/package_map.js }');
-      expect(firstRender).toContain('| Package | Kind | Version | Tests | Depends on | Notes |');
+      expect(firstRender).toContain(
+         'Summary: 3 packages (1 socles, 1 adapters, 1 libraries) — 2 without tests, 3 compliance issues.'
+      );
+      expect(firstRender).toContain('| Package | Kind | Tests | Depends on | Notes |');
+      expect(firstRender).not.toContain('| Version |');
+      expect(firstRender).toContain('| `@quatrain/alpha` | socle | no | — |  |');
+      expect(firstRender).toContain('| `@quatrain/alpha-one` | adapter (alpha) | yes | alpha |  |');
+      expect(firstRender).toContain(
+         '| `@quatrain/beta-lib` | library | no | — | license: MIT, missing files whitelist, repository not on git.qtrn.io |'
+      );
 
       const alphaIndex = firstRender.indexOf('@quatrain/alpha`');
       const alphaOneIndex = firstRender.indexOf('@quatrain/alpha-one`');
@@ -157,6 +165,25 @@ describe('bin/package_map.js', () => {
       expect(firstRender).toContain('license: MIT');
       expect(firstRender).toContain('missing files whitelist');
       expect(firstRender).toContain('repository not on git.qtrn.io');
+   });
+
+   test('bumping a package version or adding a second test file leaves render() output unchanged', () => {
+      const baseline = render(collect(tmpRoot));
+
+      const alphaManifestPath = path.join(tmpRoot, 'packages', 'alpha', 'package.json');
+      const alphaManifest: Record<string, unknown> = JSON.parse(fs.readFileSync(alphaManifestPath, 'utf8'));
+      alphaManifest.version = '2.0.0';
+      writeJson(alphaManifestPath, alphaManifest);
+
+      expect(render(collect(tmpRoot))).toBe(baseline);
+
+      fs.writeFileSync(
+         path.join(tmpRoot, 'packages', 'alpha-one', 'src', 'Extra.spec.ts'),
+         'test("extra", () => {});\n',
+         'utf8'
+      );
+
+      expect(render(collect(tmpRoot))).toBe(baseline);
    });
 
    test('escapes pipe characters in rendered table cells and descriptions', () => {

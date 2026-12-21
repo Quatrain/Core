@@ -2,7 +2,7 @@
  * Generates the Quatrain Core package map (`knowledge/package-map.md`) from `packages/*\/package.json`.
  *
  * Scans every workspace package under `packages/`, classifies each as `socle`, `adapter` or
- * `library`, counts test files under `src/`, extracts internal `@quatrain/*` dependencies and
+ * `library`, checks for test files under `src/`, extracts internal `@quatrain/*` dependencies and
  * checks manifest compliance (AGPL-3.0-only licence, `files` whitelist, `git.qtrn.io` repository).
  *
  * Usage:
@@ -53,21 +53,22 @@ function formatDescription(raw) {
    return escapeCell(sentence);
 }
 
-/** Counts `*.test.ts` and `*.spec.ts` files recursively under `dir`. */
-function countTestFiles(dir) {
+/** Checks whether at least one `*.test.ts` or `*.spec.ts` file exists recursively under `dir`. */
+function hasTestFiles(dir) {
    if (!fs.existsSync(dir)) {
-      return 0;
+      return false;
    }
-   let count = 0;
    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-         count += countTestFiles(fullPath);
+         if (hasTestFiles(fullPath)) {
+            return true;
+         }
       } else if (entry.isFile() && TEST_FILE_PATTERN.test(entry.name)) {
-         count += 1;
+         return true;
       }
    }
-   return count;
+   return false;
 }
 
 /** Extracts sorted internal `@quatrain/*` dependencies without the scope prefix. */
@@ -139,12 +140,11 @@ function collect(root = repositoryRoot) {
       return {
          dir,
          name: manifest.name || dir,
-         version: manifest.version || '',
          description: formatDescription(manifest.description),
          kind,
          socle,
          dependencies: collectInternalDependencies(manifest),
-         tests: countTestFiles(path.join(packageDir, 'src')),
+         hasTests: hasTestFiles(path.join(packageDir, 'src')),
          compliance: collectComplianceFlags(manifest),
       };
    });
@@ -198,7 +198,7 @@ function render(packages) {
    const socleCount = ordered.filter((pkg) => pkg.kind === 'socle').length;
    const adapterCount = ordered.filter((pkg) => pkg.kind === 'adapter').length;
    const libraryCount = ordered.filter((pkg) => pkg.kind === 'library').length;
-   const withoutTestsCount = ordered.filter((pkg) => pkg.tests === 0).length;
+   const withoutTestsCount = ordered.filter((pkg) => !pkg.hasTests).length;
    const complianceIssuesCount = ordered.reduce((sum, pkg) => sum + pkg.compliance.length, 0);
 
    const lines = [
@@ -206,7 +206,7 @@ function render(packages) {
       'okf_version: "0.3"',
       'type: reference',
       'title: Quatrain Core package map',
-      'description: Generated inventory of every package in the Quatrain Core monorepo, grouped by socle with dependencies, test counts and compliance flags.',
+      'description: Generated inventory of every package in the Quatrain Core monorepo, grouped by socle with dependencies, test presence and compliance flags.',
       'tags: [quatrain-core, packages]',
       'category: quatrain-core',
       'status: stable',
@@ -219,18 +219,17 @@ function render(packages) {
       '',
       `Summary: ${total} packages (${socleCount} socles, ${adapterCount} adapters, ${libraryCount} libraries) — ${withoutTestsCount} without tests, ${complianceIssuesCount} compliance issues.`,
       '',
-      '| Package | Kind | Version | Tests | Depends on | Notes |',
-      '| --- | --- | --- | ---: | --- | --- |',
+      '| Package | Kind | Tests | Depends on | Notes |',
+      '| --- | --- | --- | --- | --- |',
    ];
 
    for (const pkg of ordered) {
       const pkgCell = `\`${escapeCell(pkg.name)}\``;
       const kindCell = pkg.kind === 'adapter' && pkg.socle ? `adapter (${escapeCell(pkg.socle)})` : pkg.kind;
-      const versionCell = escapeCell(pkg.version);
-      const testsCell = String(pkg.tests);
+      const testsCell = pkg.hasTests ? 'yes' : 'no';
       const depsCell = pkg.dependencies.length > 0 ? escapeCell(pkg.dependencies.join(', ')) : '—';
       const notesCell = pkg.compliance.length > 0 ? escapeCell(pkg.compliance.join(', ')) : '';
-      lines.push(`| ${pkgCell} | ${kindCell} | ${versionCell} | ${testsCell} | ${depsCell} | ${notesCell} |`);
+      lines.push(`| ${pkgCell} | ${kindCell} | ${testsCell} | ${depsCell} | ${notesCell} |`);
    }
 
    return `${lines.join('\n')}\n`;

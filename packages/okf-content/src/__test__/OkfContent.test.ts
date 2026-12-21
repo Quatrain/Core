@@ -104,7 +104,7 @@ describe('v0.2 version module', () => {
       const document = module.parse(CONCEPT)
       expect(module.validate(document)).toEqual([])
       const issues = module.validate(document, { required: ['description'] })
-      expect(issues).toEqual([expect.objectContaining({ severity: 'error', key: 'description' })])
+      expect(issues).toEqual([expect.objectContaining({ code: 'E900', level: 'error', key: 'description' })])
    })
 
    it('derives the trust tier from verifications', () => {

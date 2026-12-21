@@ -43,6 +43,8 @@ if (report.exitCode !== 0) {
 | M008 | lock not acquired within `lockTimeoutMs` |
 | M009 | version is not 14 digits, or duplicated |
 | M010 | tracking store cannot be read |
+| M011 | migrations directory cannot be read |
+| M012 | a loader failed to load a file |
 
 ### Migrating from v1
 

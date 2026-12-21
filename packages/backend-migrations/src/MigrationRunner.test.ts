@@ -382,4 +382,49 @@ describe('MigrationRunner', () => {
          )
       ).toBe(true)
    })
+
+   it('reports M011 and returns exit 2 when migrations directory does not exist', async () => {
+      const missingDir = path.join(tempDir, 'does-not-exist')
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: missingDir })
+
+      expect(report.exitCode).toBe(2)
+      expect(report.findings).toHaveLength(1)
+      expect(report.findings[0].code).toBe('M011')
+      expect(report.findings[0].level).toBe('error')
+      expect(report.findings[0].message).toContain(missingDir)
+      expect(report.planned).toEqual([])
+      expect(report.applied).toEqual([])
+      expect(primary.lockCalls).toBe(0)
+   })
+
+   it('reports M012 and returns exit 2 when a loader throws while loading a file', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(): Promise<MigrationInterface> {
+            throw new Error('bad content')
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000000_x.test'),
+         'invalid'
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+
+      expect(report.exitCode).toBe(2)
+      expect(report.findings).toHaveLength(1)
+      expect(report.findings[0].code).toBe('M012')
+      expect(report.findings[0].level).toBe('error')
+      expect(report.findings[0].file).toBe('20261216000000_x.test')
+      expect(report.findings[0].message).toContain('bad content')
+      expect(report.planned).toEqual([])
+      expect(report.applied).toEqual([])
+      expect(primary.records).toEqual([])
+      expect(primary.lockCalls).toBe(0)
+   })
 })

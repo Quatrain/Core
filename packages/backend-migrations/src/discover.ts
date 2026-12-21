@@ -1,3 +1,4 @@
+import type { Dirent } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { Migration } from './Migration'
@@ -25,7 +26,22 @@ export interface DiscoverResultInterface {
 export async function discoverMigrations(
    directory: string
 ): Promise<DiscoverResultInterface> {
-   const entries = await fs.readdir(directory, { withFileTypes: true })
+   let entries: Dirent[]
+   try {
+      entries = await fs.readdir(directory, { withFileTypes: true })
+   } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      return {
+         migrations: [],
+         findings: [
+            {
+               code: 'M011',
+               level: 'error',
+               message: `Cannot read migrations directory '${directory}': ${message}`,
+            },
+         ],
+      }
+   }
    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 
    const loaders = Migration.getLoaders()
@@ -62,7 +78,20 @@ export async function discoverMigrations(
 
       const raw = await fs.readFile(path.join(directory, entry.name))
       const content = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
-      const migration = await loader.load(entry.name, content)
+
+      let migration: MigrationInterface
+      try {
+         migration = await loader.load(entry.name, content)
+      } catch (err) {
+         const message = err instanceof Error ? err.message : String(err)
+         findings.push({
+            code: 'M012',
+            level: 'error',
+            file: entry.name,
+            message: `Failed to load migration file '${entry.name}': ${message}`,
+         })
+         continue
+      }
 
       const existingFile = seenVersions.get(migration.version)
       if (existingFile !== undefined) {

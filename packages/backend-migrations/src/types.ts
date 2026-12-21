@@ -1,5 +1,8 @@
 /**
  * Diagnostic finding codes emitted by the migration engine.
+ *
+ * - `M011`: migrations directory cannot be read
+ * - `M012`: a loader failed to load a file
  */
 export type FindingCode =
    | 'M001'
@@ -12,6 +15,8 @@ export type FindingCode =
    | 'M008'
    | 'M009'
    | 'M010'
+   | 'M011'
+   | 'M012'
 
 /**
  * Logger interface exposed to migration execution contexts.

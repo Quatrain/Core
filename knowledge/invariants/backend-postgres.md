@@ -28,8 +28,13 @@ status: draft
   - `withSession` runs `ROLLBACK` then `DISCARD ALL` (settings, temporary objects, advisory
     locks) and destroys the connection when cleanup fails or a client `error` was emitted.
   - A connection is released exactly once.
-- **I4 - A dropped connection never crashes the process.** Every checked-out client used across
-  several statements has an `error` listener for the time it is checked out.
+- **I4 - A dropped connection never crashes the process.** *Intended:* every checked-out client
+  used across several statements has an `error` listener for the time it is checked out.
+  - **Holds for `withSession`**: a scoped listener marks the session broken and the client is
+    destroyed once.
+  - **Known gap: `_query` does not hold it yet.** With session settings, it runs `BEGIN`,
+    `set_config`, the statement and `COMMIT` on a checked-out client without any listener; a
+    connection error between these round trips is an unhandled `error` event. Tracked in #138.
 - **I5 - Row isolation.** `rowIsolationSql()` produces the row-level security policy of a table
   from the session settings, with `ENABLE` and `FORCE ROW LEVEL SECURITY` (so the table owner is
   bound too); a statement without the setting sees no row and cannot write.

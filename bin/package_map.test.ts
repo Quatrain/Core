@@ -2,24 +2,32 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+interface KindOverrideInterface {
+   kind: 'library' | 'socle' | 'adapter';
+   socle?: string;
+   reason: string;
+}
+
 interface PackageEntryInterface {
    dir: string;
    name: string;
    description: string;
    kind: 'socle' | 'adapter' | 'library';
    socle: string | null;
+   kindOverrideReason: string | null;
    dependencies: string[];
    hasTests: boolean;
    compliance: string[];
 }
 
 interface PackageMapModuleInterface {
-   collect: (root?: string) => PackageEntryInterface[];
+   collect: (root?: string, overrides?: Record<string, KindOverrideInterface>) => PackageEntryInterface[];
    render: (packages: PackageEntryInterface[]) => string;
    main: (argv?: string[]) => number;
+   KIND_OVERRIDES: Record<string, KindOverrideInterface>;
 }
 
-const { collect, render, main }: PackageMapModuleInterface = require('./package_map.js');
+const { collect, render, main, KIND_OVERRIDES }: PackageMapModuleInterface = require('./package_map.js');
 
 function writeJson(filePath: string, data: Record<string, unknown>): void {
    fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -144,6 +152,8 @@ describe('bin/package_map.js', () => {
       expect(firstRender).toContain('category: quatrain-core');
       expect(firstRender).toContain('status: stable');
       expect(firstRender).toContain('generated: { by: tool/package_map.js }');
+      expect(firstRender).toContain('<socle>-<implementation>');
+      expect(firstRender).toContain('unless');
       expect(firstRender).toContain(
          'Summary: 3 packages (1 socles, 1 adapters, 1 libraries) — 2 without tests, 3 compliance issues.'
       );
@@ -217,5 +227,265 @@ describe('bin/package_map.js', () => {
       } finally {
          errorSpy.mockRestore();
       }
+   });
+
+   test('validates repository host using parsed URL hostname', () => {
+      writeJson(path.join(tmpRoot, 'packages', 'spoof-path', 'package.json'), {
+         name: '@quatrain/spoof-path',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: {
+            type: 'git',
+            url: 'https://example.org/git.qtrn.io/x',
+         },
+      });
+      writeJson(path.join(tmpRoot, 'packages', 'spoof-host', 'package.json'), {
+         name: '@quatrain/spoof-host',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: {
+            type: 'git',
+            url: 'git+https://git.qtrn.io.example.org/Quatrain/Core.git',
+         },
+      });
+      writeJson(path.join(tmpRoot, 'packages', 'unparsable-repo', 'package.json'), {
+         name: '@quatrain/unparsable-repo',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: {
+            type: 'git',
+            url: 'git+not a valid url',
+         },
+      });
+      writeJson(path.join(tmpRoot, 'packages', 'valid-https', 'package.json'), {
+         name: '@quatrain/valid-https',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: {
+            type: 'git',
+            url: 'https://git.qtrn.io/Quatrain/Core.git',
+         },
+      });
+
+      const byDir = new Map(collect(tmpRoot).map((pkg) => [pkg.dir, pkg]));
+      expect(byDir.get('spoof-path')?.compliance).toEqual(['repository not on git.qtrn.io']);
+      expect(byDir.get('spoof-host')?.compliance).toEqual(['repository not on git.qtrn.io']);
+      expect(byDir.get('unparsable-repo')?.compliance).toEqual(['repository not on git.qtrn.io']);
+      expect(byDir.get('valid-https')?.compliance).toEqual([]);
+   });
+
+   test('throws in collect and returns 1 in main when package.json is missing a string name', () => {
+      writeJson(path.join(tmpRoot, 'packages', 'nameless-pkg', 'package.json'), {
+         version: '1.0.0',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: {
+            type: 'git',
+            url: 'git+https://git.qtrn.io/Quatrain/Core.git',
+         },
+      });
+
+      expect(() => collect(tmpRoot)).toThrow(/nameless-pkg/);
+
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+         expect(main(['--root', tmpRoot])).toBe(1);
+         expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('nameless-pkg'));
+      } finally {
+         errorSpy.mockRestore();
+      }
+   });
+
+   test('throws in collect when package.json name is not a non-empty string', () => {
+      writeJson(path.join(tmpRoot, 'packages', 'bad-name-pkg', 'package.json'), {
+         name: 42,
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: {
+            type: 'git',
+            url: 'git+https://git.qtrn.io/Quatrain/Core.git',
+         },
+      });
+
+      expect(() => collect(tmpRoot)).toThrow(/bad-name-pkg/);
+   });
+
+   test('applies explicit KIND_OVERRIDES over naming heuristic and renders override reason in Notes', () => {
+      expect(KIND_OVERRIDES['okf-content']).toEqual({
+         kind: 'library',
+         reason: 'content operations over the okf foundation, not an implementation of its contract',
+      });
+      expect(KIND_OVERRIDES['backend-migrations']).toEqual({
+         kind: 'library',
+         reason: 'migration engine using backends, not a backend implementation',
+      });
+
+      writeJson(path.join(tmpRoot, 'packages', 'okf', 'package.json'), {
+         name: '@quatrain/okf',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: { type: 'git', url: 'git+https://git.qtrn.io/Quatrain/Core.git' },
+      });
+      writeJson(path.join(tmpRoot, 'packages', 'okf-ingest', 'package.json'), {
+         name: '@quatrain/okf-ingest',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: { type: 'git', url: 'git+https://git.qtrn.io/Quatrain/Core.git' },
+      });
+      writeJson(path.join(tmpRoot, 'packages', 'okf-content', 'package.json'), {
+         name: '@quatrain/okf-content',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: { type: 'git', url: 'git+https://git.qtrn.io/Quatrain/Core.git' },
+      });
+      writeJson(path.join(tmpRoot, 'packages', 'backend', 'package.json'), {
+         name: '@quatrain/backend',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: { type: 'git', url: 'git+https://git.qtrn.io/Quatrain/Core.git' },
+      });
+      writeJson(path.join(tmpRoot, 'packages', 'backend-postgres', 'package.json'), {
+         name: '@quatrain/backend-postgres',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: { type: 'git', url: 'git+https://git.qtrn.io/Quatrain/Core.git' },
+      });
+      writeJson(path.join(tmpRoot, 'packages', 'backend-migrations', 'package.json'), {
+         name: '@quatrain/backend-migrations',
+         license: 'AGPL-3.0-only',
+         files: ['dist/'],
+         repository: { type: 'git', url: 'git+https://git.qtrn.io/Quatrain/Core.git' },
+      });
+
+      const packages = collect(tmpRoot);
+      const byDir = new Map(packages.map((pkg) => [pkg.dir, pkg]));
+
+      expect(byDir.get('okf-content')?.kind).toBe('library');
+      expect(byDir.get('okf-content')?.socle).toBeNull();
+      expect(byDir.get('okf-content')?.kindOverrideReason).toBe(
+         'content operations over the okf foundation, not an implementation of its contract'
+      );
+
+      expect(byDir.get('backend-migrations')?.kind).toBe('library');
+      expect(byDir.get('backend-migrations')?.socle).toBeNull();
+      expect(byDir.get('backend-migrations')?.kindOverrideReason).toBe(
+         'migration engine using backends, not a backend implementation'
+      );
+
+      const rendered = render(packages);
+      expect(rendered).toContain(
+         '| `@quatrain/okf-content` | library | no | — | kind overridden: content operations over the okf foundation, not an implementation of its contract |'
+      );
+      expect(rendered).toContain(
+         '| `@quatrain/backend-migrations` | library | no | — | kind overridden: migration engine using backends, not a backend implementation |'
+      );
+      expect(rendered).toContain('3 compliance issues.');
+
+      const customPackages = collect(tmpRoot, {
+         'beta-lib': {
+            kind: 'adapter',
+            socle: 'alpha',
+            reason: 'custom adapter override',
+         },
+      });
+      const customBeta = customPackages.find((pkg) => pkg.dir === 'beta-lib');
+      expect(customBeta?.kind).toBe('adapter');
+      expect(customBeta?.socle).toBe('alpha');
+      expect(customBeta?.kindOverrideReason).toBe('custom adapter override');
+
+      const customRendered = render(customPackages);
+      expect(customRendered).toContain(
+         '| `@quatrain/beta-lib` | adapter (alpha) | no | — | license: MIT, missing files whitelist, repository not on git.qtrn.io, kind overridden: custom adapter override |'
+      );
+   });
+
+   describe('drift detection with main --check', () => {
+      function writeBaselineMap(): string {
+         expect(main(['--root', tmpRoot])).toBe(0);
+         expect(main(['--check', '--root', tmpRoot])).toBe(0);
+         return path.join(tmpRoot, 'knowledge', 'package-map.md');
+      }
+
+      test('returns 1 when one character of the generated file is edited', () => {
+         const mapPath = writeBaselineMap();
+         const content = fs.readFileSync(mapPath, 'utf8');
+         fs.writeFileSync(mapPath, content.replace('# Quatrain', '# quatrain'), 'utf8');
+
+         const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+         try {
+            expect(main(['--check', '--root', tmpRoot])).toBe(1);
+         } finally {
+            errorSpy.mockRestore();
+         }
+      });
+
+      test('returns 1 when an internal dependency changes', () => {
+         writeBaselineMap();
+         const manifestPath = path.join(tmpRoot, 'packages', 'alpha-one', 'package.json');
+         const manifest: Record<string, unknown> = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+         manifest.dependencies = {
+            '@quatrain/alpha': 'workspace:*',
+            '@quatrain/beta-lib': 'workspace:*',
+            'third-party-lib': '^1.0.0',
+         };
+         writeJson(manifestPath, manifest);
+
+         const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+         try {
+            expect(main(['--check', '--root', tmpRoot])).toBe(1);
+         } finally {
+            errorSpy.mockRestore();
+         }
+      });
+
+      test('returns 1 when the last test file of a package is removed', () => {
+         writeBaselineMap();
+         fs.unlinkSync(path.join(tmpRoot, 'packages', 'alpha-one', 'src', 'Adapter.test.ts'));
+
+         const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+         try {
+            expect(main(['--check', '--root', tmpRoot])).toBe(1);
+         } finally {
+            errorSpy.mockRestore();
+         }
+      });
+
+      test('returns 1 when a package licence becomes non-compliant', () => {
+         writeBaselineMap();
+         const manifestPath = path.join(tmpRoot, 'packages', 'alpha', 'package.json');
+         const manifest: Record<string, unknown> = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+         manifest.license = 'MIT';
+         writeJson(manifestPath, manifest);
+
+         const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+         try {
+            expect(main(['--check', '--root', tmpRoot])).toBe(1);
+         } finally {
+            errorSpy.mockRestore();
+         }
+      });
+
+      test('returns 1 when a new package is added', () => {
+         writeBaselineMap();
+         writeJson(path.join(tmpRoot, 'packages', 'gamma', 'package.json'), {
+            name: '@quatrain/gamma',
+            version: '1.0.0',
+            license: 'AGPL-3.0-only',
+            files: ['dist/'],
+            repository: {
+               type: 'git',
+               url: 'git+https://git.qtrn.io/Quatrain/Core.git',
+               directory: 'packages/gamma',
+            },
+            dependencies: {},
+         });
+
+         const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+         try {
+            expect(main(['--check', '--root', tmpRoot])).toBe(1);
+         } finally {
+            errorSpy.mockRestore();
+         }
+      });
    });
 });

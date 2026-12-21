@@ -29,6 +29,9 @@ units under `architecture/` and `methodology/` in this folder extend some of the
   everything else.
 - R1.3: Error messages carry the identifier that failed (alias, collection, uid, setting name),
   never a secret, a password or a connection string.
+  Reference implementation: the allow-list of error details of `@quatrain/backend-migrations`
+  (RFC-002 §3.9): findings and logs show the class and code of an external error, never its
+  message.
 
 ## R2. Public API
 
@@ -52,8 +55,8 @@ units under `architecture/` and `methodology/` in this folder extend some of the
   ```
 - R3.3: Every runtime import of the package is listed in `dependencies` (not only hoisted by the
   workspace).
-- Measured on 2026-12-16 (87 manifests): `license` missing or different in 6, `repository` still
-  on GitHub in 3, no `files` whitelist in 11. New and touched packages comply; the rest is debt.
+- The current gaps are listed per package in the generated [package map](package-map.md)
+  (Notes column). New and touched packages comply; the rest is debt.
 
 ## R4. Third-party dependencies
 
@@ -77,8 +80,8 @@ units under `architecture/` and `methodology/` in this folder extend some of the
 
 ## R6. Packages without tests
 
-- R6.1: A change to a package that has no tests adds tests for the code it changes (measured on
-  2026-12-16: 22 of 88 packages have no test file). The package map shows which ones.
+- R6.1: A change to a package that has no tests adds tests for the code it changes. The
+  [package map](package-map.md) shows which packages have none (Tests column).
 
 ## R7. Documentation
 

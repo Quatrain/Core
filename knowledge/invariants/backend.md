@@ -16,8 +16,9 @@ status: draft
 Each invariant names where it is enforced today. A change that breaks one is a breaking change.
 
 - **I1 - Registry.** `Backend.getBackend(alias)` returns the adapter registered with
-  `Backend.addBackend(adapter, alias, setDefault)` and throws `Unknown backend alias: '<alias>'`
-  for an unknown alias; it never returns another adapter. (`Backend.ts`)
+  `Backend.addBackend(adapter, alias, setDefault)` and throws a plain `Error`
+  (`Unknown backend alias: '<alias>'`, not a `BackendError`) for an unknown alias; it never
+  returns another adapter. (`Backend.ts`)
 - **I2 - Middlewares.** An adapter holds at most one middleware per class name:
   `addMiddleware` throws a `BackendError` on a duplicate. Middlewares run `before` and `after`
   each action. (`AbstractBackendAdapter.ts`)

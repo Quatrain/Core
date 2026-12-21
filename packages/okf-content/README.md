@@ -208,7 +208,7 @@ await OkfContent.applyPlan(fs, plan)
 | C007 | warning | path or link escapes the bundle: fix by hand |
 | C008 | warning | parent index entry has content the converter would overwrite: move title and description by hand |
 | C009 | warning | sub-directory `index.md` has metadata the converter cannot move to the parent entry: move it by hand |
-| C010 | error | root `okf_version` or metadata could not be updated in place: update it by hand and convert again |
+| C010 | error | root `okf_version`, root metadata, or content hash could not be updated in place: update it by hand and convert again |
 | C011 | warning | several parent index entries point to this directory; merge them by hand |
 | C012 | warning | path or link is ambiguous between the file's directory (v0.3) and the bundle root (v0.2): choose one by hand |
 | C013 | warning | path field could not be rewritten in place: fix it by hand |

@@ -5,7 +5,7 @@
  */
 
 import { OkfDocumentInterface, OkfFormatError } from '@quatrain/okf'
-import { isMap, isPair, isScalar, isSeq, parseDocument } from 'yaml'
+import { isAlias, isMap, isPair, isScalar, isSeq, parseDocument } from 'yaml'
 import { baseName } from '../bundle/OkfBundle'
 import { bundleDirname, resolveBundleValue } from '../common/paths'
 import { isBlank } from '../common/values'
@@ -29,20 +29,24 @@ const REF_DEF_RE =
    /^(\ufeff? {0,3}\[(?!\^)[^\]]+\]:\s*<?)([^>\s]+)(>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\r?)$/
 const BULLET_RE = /^(\s*[*-]\s+)\[((?:\\.|[^\]\\])*)\]\(([^)\s]+)\)(.*)$/
 const UNSAFE_TRAILING_RE = /[[\]()`]/
-const YAML_PLAIN_UNSAFE_START_RE = /^[-?:,\[\]{}#&*!|>'"%@`]/
-const YAML_CORE_SPECIAL_RE =
-   /^(?:null|Null|NULL|~|true|True|TRUE|false|False|FALSE|\.nan|\.NaN|\.NAN|[+-]?(?:\.inf|\.Inf|\.INF)|[+-]?(?:0x[0-9a-fA-F]+|0o[0-7]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))$/
+const YAML_PARSE_OPTIONS = {
+   version: '1.2' as const,
+   schema: 'core' as const,
+   uniqueKeys: true,
+   prettyErrors: false,
+}
 const MALFORMED_FRONTMATTER_MESSAGE =
    'frontmatter cannot be parsed: file left unchanged, fix it and convert again'
 const UNSAFE_PARENT_ENTRY_MESSAGE =
    'the parent index entry has content the converter would overwrite; move the title and description by hand'
 const DUPLICATE_PARENT_ENTRY_MESSAGE =
    'several parent index entries point to this directory; merge them by hand'
-const UNUPDATABLE_ROOT_MESSAGE =
-   'okf_version could not be updated; set it to "0.3" by hand and convert again'
 
 type ParentIndexUpdateResultType = 'ok' | 'malformed' | 'unsafe' | 'duplicate'
 type SingleLineScalarStyleType = 'PLAIN' | 'QUOTE_SINGLE' | 'QUOTE_DOUBLE'
+type LocateScalarResultType =
+   | { ok: true; scalar: LocatedScalarInterface }
+   | { ok: false; reason: string }
 
 type PathRewriteResultType =
    | { status: 'ok'; value: string; changed: boolean }
@@ -68,10 +72,8 @@ interface LocatedScalarInterface {
    style: SingleLineScalarStyleType
 }
 
-interface TextSpliceInterface {
-   start: number
-   end: number
-   replacement: string
+function unupdatableMessage(key: string, file: string, reason: string): string {
+   return `${key} in ${file} cannot be updated in place (${reason}); update it by hand and convert again`
 }
 
 function addDirectoryPrefixes(dirs: Set<string>, filePath: string): void {
@@ -194,64 +196,263 @@ function encodePath(path: string): string {
       .replace(/\?/g, '%3F')
 }
 
-function isSafePlainYamlString(value: string): boolean {
-   if (value === '' || /[\r\n]/.test(value)) {
+function readsBackAsPlainString(value: string): boolean {
+   if (
+      value === '' ||
+      /[\r\n\u0085\u2028\u2029\x00-\x1f\x7f]/.test(value) ||
+      value.trim() !== value
+   ) {
       return false
    }
-   if (/^[ \t]|[ \t]$/.test(value)) {
+   const doc = parseDocument(`k: ${value}\n`, YAML_PARSE_OPTIONS)
+   if (doc.errors.length > 0 || !isMap(doc.contents)) {
       return false
    }
-   if (YAML_PLAIN_UNSAFE_START_RE.test(value)) {
+   const data = doc.toJS() as Record<string, unknown>
+   return typeof data?.k === 'string' && data.k === value
+}
+
+/**
+ * Formats a string scalar for insertion or replacement in YAML frontmatter.
+ *
+ * Uses `JSON.stringify` except when replacing a plain scalar whose new text reads back
+ * as the same string, or a single-quoted scalar when the value contains no single quote.
+ *
+ * @param value - Intended string value.
+ * @param originalStyle - Style of the scalar being replaced, or `undefined` when inserting.
+ * @returns Serialised YAML scalar text.
+ */
+function formatScalarValue(value: string, originalStyle?: SingleLineScalarStyleType): string {
+   if (originalStyle === 'PLAIN' && readsBackAsPlainString(value)) {
+      return value
+   }
+   if (
+      originalStyle === 'QUOTE_SINGLE' &&
+      !value.includes("'") &&
+      !/[\r\n\u0085\u2028\u2029]/.test(value)
+   ) {
+      return `'${value}'`
+   }
+   return JSON.stringify(value)
+}
+
+function columnAt(block: string, offset: number): number {
+   if (offset <= 0) {
+      return 0
+   }
+   const prevNewline = block.lastIndexOf('\n', offset - 1)
+   return prevNewline < 0 ? offset : offset - (prevNewline + 1)
+}
+
+function isRootMapIndented(block: string, rootMap: { items: unknown[] }): boolean {
+   for (const item of rootMap.items) {
+      if (isPair(item) && item.key && typeof item.key === 'object' && 'range' in item.key) {
+         const range = (item.key as { range?: readonly number[] | null }).range
+         if (range && columnAt(block, range[0]) !== 0) {
+            return true
+         }
+      }
+   }
+   return false
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+   return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Date)
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+   if (Object.is(a, b)) {
+      return true
+   }
+   if (a instanceof Date && b instanceof Date) {
+      return Object.is(a.getTime(), b.getTime())
+   }
+   if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) {
+         return false
+      }
+      for (let i = 0; i < a.length; i += 1) {
+         if (!deepEqual(a[i], b[i])) {
+            return false
+         }
+      }
+      return true
+   }
+   if (isPlainObject(a) && isPlainObject(b)) {
+      const aKeys = Object.keys(a)
+      const bKeys = Object.keys(b)
+      if (aKeys.length !== bKeys.length) {
+         return false
+      }
+      for (const key of aKeys) {
+         if (!Object.prototype.hasOwnProperty.call(b, key) || !deepEqual(a[key], b[key])) {
+            return false
+         }
+      }
+      return true
+   }
+   return false
+}
+
+function parseBlockMappingData(
+   block: string,
+   allowEmpty: boolean
+): Record<string, unknown> | undefined {
+   const doc = parseDocument(block, YAML_PARSE_OPTIONS)
+   if (doc.errors.length > 0) {
+      return undefined
+   }
+   if (doc.contents === null) {
+      return allowEmpty ? {} : undefined
+   }
+   if (!isMap(doc.contents)) {
+      return undefined
+   }
+   const data = doc.toJS()
+   return isPlainObject(data) ? data : undefined
+}
+
+/**
+ * Reparses the edited frontmatter after a top-level splice and verifies that every other key
+ * kept its original value while the edited key equals the intended string.
+ *
+ * @internal
+ * @param originalBlock - Raw YAML block before splicing.
+ * @param editedBlock - Raw YAML block after splicing.
+ * @param key - Top-level key edited or inserted.
+ * @param expectedValue - Intended string value for `key`.
+ * @returns `true` when the edited block reparses cleanly with exact preservation.
+ */
+export function verifyTopLevelSplice(
+   originalBlock: string,
+   editedBlock: string,
+   key: string,
+   expectedValue: string
+): boolean {
+   const origData = parseBlockMappingData(originalBlock, true)
+   const nextData = parseBlockMappingData(editedBlock, false)
+   if (!origData || !nextData) {
       return false
    }
-   if (/[ \t]#/.test(value) || /:(?:[ \t]|$)/.test(value)) {
+   if (typeof nextData[key] !== 'string' || nextData[key] !== expectedValue) {
       return false
    }
-   if (YAML_CORE_SPECIAL_RE.test(value)) {
-      return false
+   for (const k of Object.keys(origData)) {
+      if (k === key) {
+         continue
+      }
+      if (!Object.prototype.hasOwnProperty.call(nextData, k) || !deepEqual(origData[k], nextData[k])) {
+         return false
+      }
+   }
+   for (const k of Object.keys(nextData)) {
+      if (k !== key && !Object.prototype.hasOwnProperty.call(origData, k)) {
+         return false
+      }
    }
    return true
 }
 
-function formatInsertedScalar(value: string): string {
-   return isSafePlainYamlString(value) ? value : JSON.stringify(value)
-}
-
-function formatScalarReplacement(
-   value: string,
-   style: SingleLineScalarStyleType,
-   allowFallbackToQuoted: boolean
-): string | undefined {
-   if (style === 'QUOTE_DOUBLE') {
-      return JSON.stringify(value)
+function verifyNestedMapResource(
+   origObj: unknown,
+   nextObj: unknown,
+   expectedValue: string
+): boolean {
+   if (!isPlainObject(origObj) || !isPlainObject(nextObj)) {
+      return false
    }
-   if (style === 'QUOTE_SINGLE') {
-      if (/[\r\n]/.test(value)) {
-         return undefined
+   if (typeof nextObj.resource !== 'string' || nextObj.resource !== expectedValue) {
+      return false
+   }
+   for (const k of Object.keys(origObj)) {
+      if (k === 'resource') {
+         continue
       }
-      return `'${value.replace(/'/g, "''")}'`
-   }
-   if (isSafePlainYamlString(value)) {
-      return value
-   }
-   if (allowFallbackToQuoted) {
-      return JSON.stringify(value)
-   }
-   return undefined
-}
-
-function applySplices(text: string, edits: TextSpliceInterface[]): string | undefined {
-   const sorted = [...edits].sort((a, b) => b.start - a.start)
-   for (let i = 0; i + 1 < sorted.length; i += 1) {
-      if (sorted[i + 1].end > sorted[i].start) {
-         return undefined
+      if (!Object.prototype.hasOwnProperty.call(nextObj, k) || !deepEqual(origObj[k], nextObj[k])) {
+         return false
       }
    }
-   let out = text
-   for (const edit of sorted) {
-      out = out.slice(0, edit.start) + edit.replacement + out.slice(edit.end)
+   for (const k of Object.keys(nextObj)) {
+      if (k !== 'resource' && !Object.prototype.hasOwnProperty.call(origObj, k)) {
+         return false
+      }
    }
-   return out
+   return true
+}
+
+/**
+ * Reparses the edited frontmatter after a path-field splice and verifies that every other key
+ * kept its original value while the edited path field equals the intended string.
+ *
+ * @internal
+ * @param originalBlock - Raw YAML block before splicing.
+ * @param editedBlock - Raw YAML block after splicing.
+ * @param field - Path field name (`resource`, `executor.resource`, `sources[0].resource`, etc.).
+ * @param expectedValue - Intended string value for `field`.
+ * @returns `true` when the edited block reparses cleanly with exact preservation.
+ */
+export function verifyPathFieldSplice(
+   originalBlock: string,
+   editedBlock: string,
+   field: string,
+   expectedValue: string
+): boolean {
+   if (field === 'resource' || field === 'superseded_by' || field === 'computation') {
+      return verifyTopLevelSplice(originalBlock, editedBlock, field, expectedValue)
+   }
+   const origData = parseBlockMappingData(originalBlock, false)
+   const nextData = parseBlockMappingData(editedBlock, false)
+   if (!origData || !nextData) {
+      return false
+   }
+
+   const topKey =
+      field === 'executor.resource' || field === 'attester.resource'
+         ? field.slice(0, field.indexOf('.'))
+         : 'sources'
+
+   for (const k of Object.keys(origData)) {
+      if (k === topKey) {
+         continue
+      }
+      if (!Object.prototype.hasOwnProperty.call(nextData, k) || !deepEqual(origData[k], nextData[k])) {
+         return false
+      }
+   }
+   for (const k of Object.keys(nextData)) {
+      if (k !== topKey && !Object.prototype.hasOwnProperty.call(origData, k)) {
+         return false
+      }
+   }
+
+   if (field === 'executor.resource' || field === 'attester.resource') {
+      return verifyNestedMapResource(origData[topKey], nextData[topKey], expectedValue)
+   }
+
+   const sourceMatch = /^sources\[(\d+)\]\.resource$/.exec(field)
+   if (!sourceMatch) {
+      return false
+   }
+   const index = Number.parseInt(sourceMatch[1], 10)
+   if (Array.isArray(origData.sources)) {
+      if (!Array.isArray(nextData.sources) || nextData.sources.length !== origData.sources.length) {
+         return false
+      }
+      for (let i = 0; i < origData.sources.length; i += 1) {
+         if (i === index) {
+            if (!verifyNestedMapResource(origData.sources[i], nextData.sources[i], expectedValue)) {
+               return false
+            }
+         } else if (!deepEqual(origData.sources[i], nextData.sources[i])) {
+            return false
+         }
+      }
+      return true
+   }
+   if (index === 0) {
+      return verifyNestedMapResource(origData.sources, nextData.sources, expectedValue)
+   }
+   return false
 }
 
 function findMapPair(map: { items: unknown[] }, keyName: string): { key: unknown; value: unknown } | undefined {
@@ -263,37 +464,62 @@ function findMapPair(map: { items: unknown[] }, keyName: string): { key: unknown
    return undefined
 }
 
-function locateSingleLineScalar(block: string, node: unknown): LocatedScalarInterface | undefined {
+function hasAnchor(node: unknown): boolean {
+   return (
+      typeof node === 'object' &&
+      node !== null &&
+      'anchor' in node &&
+      typeof (node as { anchor?: unknown }).anchor === 'string' &&
+      (node as { anchor: string }).anchor !== ''
+   )
+}
+
+function locateSingleLineScalar(block: string, node: unknown): LocateScalarResultType {
+   if (node === null || node === undefined) {
+      return { ok: false, reason: 'empty scalar' }
+   }
+   if (isAlias(node)) {
+      return { ok: false, reason: 'anchor or alias' }
+   }
    if (!isScalar(node) || !node.range) {
-      return undefined
+      return { ok: false, reason: 'not a single-line scalar' }
+   }
+   if (hasAnchor(node)) {
+      return { ok: false, reason: 'anchor or alias' }
+   }
+   if (node.type === 'BLOCK_LITERAL' || node.type === 'BLOCK_FOLDED') {
+      return { ok: false, reason: 'multi-line or block scalar' }
    }
    if (node.type !== 'PLAIN' && node.type !== 'QUOTE_SINGLE' && node.type !== 'QUOTE_DOUBLE') {
-      return undefined
+      return { ok: false, reason: 'multi-line or block scalar' }
    }
    const start = node.range[0]
    let end = node.range[1]
    const raw = block.slice(start, end)
    if (/[\r\n]/.test(raw)) {
-      return undefined
+      return { ok: false, reason: 'multi-line or block scalar' }
    }
    if (node.type === 'QUOTE_DOUBLE' && (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"'))) {
-      return undefined
+      return { ok: false, reason: 'multi-line or block scalar' }
    }
    if (node.type === 'QUOTE_SINGLE' && (raw.length < 2 || !raw.startsWith("'") || !raw.endsWith("'"))) {
-      return undefined
+      return { ok: false, reason: 'multi-line or block scalar' }
    }
    if (node.type === 'PLAIN') {
       while (end > start && (block[end - 1] === ' ' || block[end - 1] === '\t')) {
          end -= 1
       }
+      if (end <= start) {
+         return { ok: false, reason: 'empty scalar' }
+      }
    }
-   return { start, end, style: node.type }
+   return { ok: true, scalar: { start, end, style: node.type } }
 }
 
 /**
  * Locates the exact single-line YAML scalar span for a concept path field inside a block mapping.
- * Returns `undefined` for flow mappings, multi-line scalars, or any structure that cannot be
- * spliced unambiguously in place.
+ * Returns `undefined` for flow mappings, indented root mappings, anchors/aliases, empty scalars,
+ * multi-line scalars, or any structure that cannot be spliced unambiguously in place.
  *
  * @param block - Raw YAML frontmatter block between fences.
  * @param field - Dotted/indexed path field name (e.g. `resource`, `sources[0].resource`).
@@ -305,13 +531,13 @@ function locatePathFieldScalar(
    field: string,
    expectedValue: string
 ): LocatedScalarInterface | undefined {
-   const parsed = parseDocument(block, {
-      version: '1.2',
-      schema: 'core',
-      uniqueKeys: true,
-      prettyErrors: false,
-   })
-   if (parsed.errors.length > 0 || !isMap(parsed.contents) || parsed.contents.flow) {
+   const parsed = parseDocument(block, YAML_PARSE_OPTIONS)
+   if (
+      parsed.errors.length > 0 ||
+      !isMap(parsed.contents) ||
+      parsed.contents.flow ||
+      isRootMapIndented(block, parsed.contents)
+   ) {
       return undefined
    }
    const rootMap = parsed.contents
@@ -322,7 +548,7 @@ function locatePathFieldScalar(
    } else if (field === 'executor.resource' || field === 'attester.resource') {
       const parentKey = field.slice(0, field.indexOf('.'))
       const parentVal = findMapPair(rootMap, parentKey)?.value
-      if (!isMap(parentVal) || parentVal.flow) {
+      if (isAlias(parentVal) || hasAnchor(parentVal) || !isMap(parentVal) || parentVal.flow) {
          return undefined
       }
       targetNode = findMapPair(parentVal, 'resource')?.value
@@ -333,12 +559,15 @@ function locatePathFieldScalar(
       }
       const index = Number.parseInt(sourceMatch[1], 10)
       const sourcesVal = findMapPair(rootMap, 'sources')?.value
+      if (isAlias(sourcesVal) || hasAnchor(sourcesVal)) {
+         return undefined
+      }
       if (isSeq(sourcesVal)) {
          if (sourcesVal.flow) {
             return undefined
          }
          const entry = sourcesVal.items[index]
-         if (!isMap(entry) || entry.flow) {
+         if (isAlias(entry) || hasAnchor(entry) || !isMap(entry) || entry.flow) {
             return undefined
          }
          targetNode = findMapPair(entry, 'resource')?.value
@@ -355,7 +584,8 @@ function locatePathFieldScalar(
    if (!isScalar(targetNode) || targetNode.value !== expectedValue) {
       return undefined
    }
-   return locateSingleLineScalar(block, targetNode)
+   const located = locateSingleLineScalar(block, targetNode)
+   return located.ok ? located.scalar : undefined
 }
 
 function rewritePathValue(
@@ -604,7 +834,8 @@ function rewritePaths(
          }
          if (document) {
             const parts = splitExactFrontmatter(text)
-            const fmEdits: TextSpliceInterface[] = []
+            let currentBlock = parts ? parts.block : ''
+            let frontmatterChanged = false
             let unrewritableField = false
 
             for (const [field, value] of pathFieldValues(document)) {
@@ -634,11 +865,10 @@ function rewritePaths(
                      message: `${value} is ambiguous: it points to ${resolution.dirPath} under v0.3 and to ${resolution.rootPath} under v0.2; choose one by hand`,
                   })
                } else if (resolution.changed) {
-                  const located = parts ? locatePathFieldScalar(parts.block, field, value) : undefined
-                  const replacement = located
-                     ? formatScalarReplacement(resolution.value, located.style, false)
+                  const located = parts
+                     ? locatePathFieldScalar(currentBlock, field, value)
                      : undefined
-                  if (!located || replacement === undefined) {
+                  if (!located) {
                      findings.push({
                         code: 'C013',
                         level: 'warning',
@@ -648,11 +878,24 @@ function rewritePaths(
                      })
                      unrewritableField = true
                   } else {
-                     fmEdits.push({
-                        start: located.start,
-                        end: located.end,
-                        replacement,
-                     })
+                     const replacement = formatScalarValue(resolution.value, located.style)
+                     const nextBlock =
+                        currentBlock.slice(0, located.start) +
+                        replacement +
+                        currentBlock.slice(located.end)
+                     if (!verifyPathFieldSplice(currentBlock, nextBlock, field, resolution.value)) {
+                        findings.push({
+                           code: 'C013',
+                           level: 'warning',
+                           file,
+                           key: field,
+                           message: `path field ${field} could not be rewritten in place; fix it by hand`,
+                        })
+                        unrewritableField = true
+                     } else {
+                        currentBlock = nextBlock
+                        frontmatterChanged = true
+                     }
                   }
                }
             }
@@ -661,28 +904,13 @@ function rewritePaths(
                continue
             }
 
-            let nextBlock = parts ? parts.block : ''
-            if (fmEdits.length > 0 && parts) {
-               const spliced = applySplices(parts.block, fmEdits)
-               if (spliced === undefined) {
-                  findings.push({
-                     code: 'C013',
-                     level: 'warning',
-                     file,
-                     message: 'path field could not be rewritten in place; fix it by hand',
-                  })
-                  continue
-               }
-               nextBlock = spliced
-            }
-
             const bodyLine = bodyLineOf(document) ?? 1
             const bodyResult = rewriteBodyLinks(document.body, bodyLine, file, dir, files, dirs, findings)
-            if (fmEdits.length > 0 || bodyResult.changed) {
+            if (frontmatterChanged || bodyResult.changed) {
                if (parts) {
                   files.set(
                      file,
-                     parts.bom + parts.openLine + nextBlock + parts.closeLine + bodyResult.body
+                     parts.bom + parts.openLine + currentBlock + parts.closeLine + bodyResult.body
                   )
                } else {
                   const head = text.slice(0, text.length - document.body.length)
@@ -970,62 +1198,108 @@ function cleanLogs(
 function spliceRootFrontmatter(
    current: string,
    options: OkfConvertOptionsInterface
-): { ok: true; text: string; findings: OkfFindingInterface[] } | { ok: false } {
+):
+   | { ok: true; text: string; findings: OkfFindingInterface[] }
+   | { ok: false; key: string; reason: string } {
    const parts = splitExactFrontmatter(current)
    if (!parts) {
-      return { ok: false }
+      return { ok: false, key: 'okf_version', reason: 'non-standard frontmatter fence' }
    }
-   const parsed = parseDocument(parts.block, {
-      version: '1.2',
-      schema: 'core',
-      uniqueKeys: true,
-      prettyErrors: false,
-   })
-   if (parsed.errors.length > 0) {
-      return { ok: false }
+   const initialParsed = parseDocument(parts.block, YAML_PARSE_OPTIONS)
+   if (initialParsed.errors.length > 0) {
+      return { ok: false, key: 'okf_version', reason: 'frontmatter could not be parsed' }
    }
-   if (parsed.contents !== null && (!isMap(parsed.contents) || parsed.contents.flow)) {
-      return { ok: false }
+   if (initialParsed.contents !== null && !isMap(initialParsed.contents)) {
+      return { ok: false, key: 'okf_version', reason: 'frontmatter is not a mapping' }
+   }
+   if (isMap(initialParsed.contents) && initialParsed.contents.flow) {
+      return { ok: false, key: 'okf_version', reason: 'inside a flow mapping' }
+   }
+   if (isMap(initialParsed.contents) && isRootMapIndented(parts.block, initialParsed.contents)) {
+      return { ok: false, key: 'okf_version', reason: 'root mapping is indented' }
    }
 
-   const rootMap = isMap(parsed.contents) ? parsed.contents : undefined
-   const edits: TextSpliceInterface[] = []
-   const insertBeforeClose: string[] = []
+   let currentBlock = parts.block
    const findings: OkfFindingInterface[] = []
 
-   const versionPair = rootMap ? findMapPair(rootMap, 'okf_version') : undefined
+   const initialMap = isMap(initialParsed.contents) ? initialParsed.contents : undefined
+   const versionPair = initialMap ? findMapPair(initialMap, 'okf_version') : undefined
    if (versionPair) {
-      const located = locateSingleLineScalar(parts.block, versionPair.value)
-      if (!located) {
-         return { ok: false }
+      const located = locateSingleLineScalar(currentBlock, versionPair.value)
+      if (!located.ok) {
+         return { ok: false, key: 'okf_version', reason: located.reason }
       }
-      const replacement = located.style === 'QUOTE_SINGLE' ? "'0.3'" : '"0.3"'
-      if (parts.block.slice(located.start, located.end) !== replacement) {
-         edits.push({ start: located.start, end: located.end, replacement })
+      const replacement = formatScalarValue('0.3', located.scalar.style)
+      if (currentBlock.slice(located.scalar.start, located.scalar.end) !== replacement) {
+         const nextBlock =
+            currentBlock.slice(0, located.scalar.start) +
+            replacement +
+            currentBlock.slice(located.scalar.end)
+         if (!verifyTopLevelSplice(currentBlock, nextBlock, 'okf_version', '0.3')) {
+            return {
+               ok: false,
+               key: 'okf_version',
+               reason: 'edited frontmatter did not reparse as expected',
+            }
+         }
+         currentBlock = nextBlock
       }
    } else {
-      edits.push({ start: 0, end: 0, replacement: `okf_version: "0.3"${parts.eol}` })
+      const nextBlock = `okf_version: ${formatScalarValue('0.3')}${parts.eol}${currentBlock}`
+      if (!verifyTopLevelSplice(currentBlock, nextBlock, 'okf_version', '0.3')) {
+         return {
+            ok: false,
+            key: 'okf_version',
+            reason: 'edited frontmatter did not reparse as expected',
+         }
+      }
+      currentBlock = nextBlock
    }
 
-   const existingData = (parsed.toJS() ?? {}) as Record<string, unknown>
    for (const key of ['title', 'description', 'license'] as const) {
+      const parsed = parseDocument(currentBlock, YAML_PARSE_OPTIONS)
+      if (parsed.errors.length > 0 || !isMap(parsed.contents)) {
+         return { ok: false, key, reason: 'edited frontmatter did not reparse as expected' }
+      }
+      const rootMap = parsed.contents
+      const existingData = (parsed.toJS() ?? {}) as Record<string, unknown>
       const override = options.root?.[key]
-      const pair = rootMap ? findMapPair(rootMap, key) : undefined
+      const pair = findMapPair(rootMap, key)
       if (override !== undefined && override !== '') {
          if (pair) {
-            const located = locateSingleLineScalar(parts.block, pair.value)
-            if (!located) {
-               return { ok: false }
+            const located = locateSingleLineScalar(currentBlock, pair.value)
+            if (!located.ok) {
+               return { ok: false, key, reason: located.reason }
             }
             if (!isScalar(pair.value) || pair.value.value !== override) {
-               const replacement = formatScalarReplacement(override, located.style, true)
-               if (replacement === undefined) {
-                  return { ok: false }
+               const replacement = formatScalarValue(override, located.scalar.style)
+               const nextBlock =
+                  currentBlock.slice(0, located.scalar.start) +
+                  replacement +
+                  currentBlock.slice(located.scalar.end)
+               if (!verifyTopLevelSplice(currentBlock, nextBlock, key, override)) {
+                  return {
+                     ok: false,
+                     key,
+                     reason: 'edited frontmatter did not reparse as expected',
+                  }
                }
-               edits.push({ start: located.start, end: located.end, replacement })
+               currentBlock = nextBlock
             }
          } else {
-            insertBeforeClose.push(`${key}: ${formatInsertedScalar(override)}${parts.eol}`)
+            const prefix =
+               currentBlock !== '' && !currentBlock.endsWith('\n')
+                  ? `${currentBlock}${parts.eol}`
+                  : currentBlock
+            const nextBlock = `${prefix}${key}: ${formatScalarValue(override)}${parts.eol}`
+            if (!verifyTopLevelSplice(currentBlock, nextBlock, key, override)) {
+               return {
+                  ok: false,
+                  key,
+                  reason: 'edited frontmatter did not reparse as expected',
+               }
+            }
+            currentBlock = nextBlock
          }
       } else if (isBlank(existingData[key])) {
          findings.push({
@@ -1038,19 +1312,9 @@ function spliceRootFrontmatter(
       }
    }
 
-   let nextBlock = applySplices(parts.block, edits)
-   if (nextBlock === undefined) {
-      return { ok: false }
-   }
-   if (insertBeforeClose.length > 0) {
-      if (nextBlock !== '' && !nextBlock.endsWith('\n')) {
-         nextBlock += parts.eol
-      }
-      nextBlock += insertBeforeClose.join('')
-   }
    return {
       ok: true,
-      text: parts.bom + parts.openLine + nextBlock + parts.closeLine + parts.body,
+      text: parts.bom + parts.openLine + currentBlock + parts.closeLine + parts.body,
       findings,
    }
 }
@@ -1082,11 +1346,11 @@ function updateRootIndex(
    const current = files.get('index.md')
 
    if (current === undefined) {
-      const fmLines = ['okf_version: "0.3"']
+      const fmLines = [`okf_version: ${formatScalarValue('0.3')}`]
       for (const key of ['title', 'description', 'license'] as const) {
          const value = options.root?.[key]
          if (value !== undefined && value !== '') {
-            fmLines.push(`${key}: ${formatInsertedScalar(value)}`)
+            fmLines.push(`${key}: ${formatScalarValue(value)}`)
          } else {
             findings.push({
                code: 'C004',
@@ -1106,11 +1370,11 @@ function updateRootIndex(
       const bom = current.startsWith('\ufeff') ? '\ufeff' : ''
       const eol = current.includes('\r\n') ? '\r\n' : '\n'
       const rest = current.slice(bom.length)
-      const fmLines = ['okf_version: "0.3"']
+      const fmLines = [`okf_version: ${formatScalarValue('0.3')}`]
       for (const key of ['title', 'description', 'license'] as const) {
          const value = options.root?.[key]
          if (value !== undefined && value !== '') {
-            fmLines.push(`${key}: ${formatInsertedScalar(value)}`)
+            fmLines.push(`${key}: ${formatScalarValue(value)}`)
          } else {
             findings.push({
                code: 'C004',
@@ -1133,7 +1397,8 @@ function updateRootIndex(
          code: 'C010',
          level: 'error',
          file: 'index.md',
-         message: UNUPDATABLE_ROOT_MESSAGE,
+         key: result.key,
+         message: unupdatableMessage(result.key, 'index.md', result.reason),
       })
       return
    }

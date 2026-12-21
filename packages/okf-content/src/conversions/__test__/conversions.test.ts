@@ -245,8 +245,8 @@ describe('conversion 0.2 -> 0.3', () => {
 
       const rootIndex = await targetFs.read('index.md')
       expect(rootIndex.startsWith('---\nokf_version: "0.3"\n')).toBe(true)
-      expect(rootIndex).toContain('title: Acme')
-      expect(rootIndex).toContain('license: CC-BY-4.0')
+      expect(rootIndex).toContain('title: "Acme"')
+      expect(rootIndex).toContain('license: "CC-BY-4.0"')
 
       const c004 = plan.findings.filter((f) => f.code === 'C004')
       expect(c004.length).toBe(1)
@@ -1584,8 +1584,8 @@ describe('round 6 (TASK-135b)', () => {
             'okf_version: \'0.3\' # version note',
             'title: "New Title" # title note',
             'x-acme-custom: 42',
-            'description: Added desc.',
-            'license: CC-BY-4.0',
+            'description: "Added desc."',
+            'license: "CC-BY-4.0"',
             '---',
             '',
             '# Contents',
@@ -1709,5 +1709,430 @@ describe('round 6 (TASK-135b)', () => {
       expect(after).toContain('Two: ``a`[no](tables/doc.md)`b`` and [yes](/tables/doc.md).')
       expect(after).toContain('Three: ```x``[no](tables/doc.md)``y``` and [yes2](/tables/doc.md).')
       expect(after).toContain('Five: `````p````[no](tables/doc.md)`q````` and [yes3](/tables/doc.md).')
+   })
+})
+
+describe('round 7 (TASK-135d)', () => {
+   const SPECIAL_VALUES = [
+      '.5',
+      '12.',
+      '1e3',
+      'true',
+      'null',
+      '~',
+      '0x1F',
+      '- x',
+      'a: b',
+      '#x',
+      "'quote",
+      '"dq"',
+      '{x}',
+      '[x]',
+   ] as const
+
+   it.each(SPECIAL_VALUES)(
+      'quotes root title %j when inserted or replacing plain, single-quoted, or double-quoted scalars',
+      async (value) => {
+         const variants = [
+            { label: 'inserted', index: '---\nokf_version: "0.2"\n---\n\n# Contents\n' },
+            { label: 'plain', index: '---\nokf_version: "0.2"\ntitle: Old\n---\n\n# Contents\n' },
+            { label: 'single', index: "---\nokf_version: '0.2'\ntitle: 'Old'\n---\n\n# Contents\n" },
+            { label: 'double', index: '---\nokf_version: "0.2"\ntitle: "Old"\n---\n\n# Contents\n' },
+         ]
+
+         for (const variant of variants) {
+            const files: Record<string, string> = { 'index.md': variant.index }
+            const plan = await OkfContent.convert(
+               new MemoryBundleFileSystem(files),
+               { to: '0.3', root: { title: value, description: 'Desc.', license: 'CC-BY-4.0' } },
+               CTX
+            )
+            expect(plan.findings.filter((f) => f.code === 'C010')).toEqual([])
+            const after = plan.changes.find((c) => c.path === 'index.md')?.after
+            expect(after).toBeDefined()
+
+            if (variant.label === 'single' && !value.includes("'")) {
+               expect(after).toContain(`title: '${value}'\n`)
+            } else {
+               expect(after).toContain(`title: ${JSON.stringify(value)}\n`)
+            }
+
+            const parsed = okfV0_3.parse(after!)
+            expect(typeof parsed.frontmatter.title).toBe('string')
+            expect(parsed.frontmatter.title).toBe(value)
+         }
+      }
+   )
+
+   it.each(SPECIAL_VALUES)(
+      'quotes path field value %j so frontmatter reparses to the exact string',
+      async (value) => {
+         const usesQueryOrFragment = value === '.5' || value === 'a: b' || value === '#x'
+         const rootFileName = usesQueryOrFragment ? 'refs/doc.md' : value
+         const rawResource =
+            value === '.5'
+               ? 'refs/doc.md?v=.5'
+               : value === 'a: b'
+                 ? 'refs/doc.md?q=a: b'
+                 : value === '#x'
+                   ? 'refs/doc.md#x'
+                   : value
+         const expectedRewritten =
+            value === '.5'
+               ? '/refs/doc.md?v=.5'
+               : value === 'a: b'
+                 ? '/refs/doc.md?q=a: b'
+                 : value === '#x'
+                   ? '/refs/doc.md#x'
+                   : `/${value
+                        .replace(/%/g, '%25')
+                        .replace(/ /g, '%20')
+                        .replace(/\(/g, '%28')
+                        .replace(/\)/g, '%29')
+                        .replace(/#/g, '%23')
+                        .replace(/\?/g, '%3F')}`
+
+         const files: Record<string, string> = {
+            'index.md': '# Contents\n',
+            [rootFileName]: 'content\n',
+            'guides/item.md': [
+               '---',
+               'type: Guide',
+               'title: Item',
+               `resource: ${JSON.stringify(rawResource)}`,
+               'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+               '---',
+               '',
+               'Body.',
+               '',
+            ].join('\n'),
+         }
+         const plan = await OkfContent.convert(
+            new MemoryBundleFileSystem(files),
+            { to: '0.3', root: { title: 'Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+            CTX
+         )
+         expect(plan.findings.filter((f) => f.code === 'C010' || f.code === 'C013')).toEqual([])
+         const after = plan.changes.find((c) => c.path === 'guides/item.md')?.after
+         expect(after).toBeDefined()
+         const parsed = okfV0_3.parse(after!)
+         expect(typeof parsed.frontmatter.resource).toBe('string')
+         expect(parsed.frontmatter.resource).toBe(expectedRewritten)
+      }
+   )
+
+   it('switches single-quoted path field to JSON.stringify when rewritten value contains a single quote', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         "'quote": 'content\n',
+         'guides/item.md': [
+            '---',
+            'type: Guide',
+            'title: Item',
+            "resource: '''quote'",
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Body.',
+            '',
+         ].join('\n'),
+      }
+      const plan = await OkfContent.convert(
+         new MemoryBundleFileSystem(files),
+         { to: '0.3', root: { title: 'Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+      expect(plan.findings.filter((f) => f.code === 'C013')).toEqual([])
+      const after = plan.changes.find((c) => c.path === 'guides/item.md')?.after
+      expect(after).toBeDefined()
+      expect(after).toContain(`resource: ${JSON.stringify("/'quote")}\n`)
+      expect(okfV0_3.parse(after!).frontmatter.resource).toBe("/'quote")
+   })
+
+   it.each([
+      {
+         label: 'empty title without comment',
+         key: 'title',
+         frontmatter: 'okf_version: "0.2"\ntitle:\ndescription: Desc.\nlicense: CC-BY-4.0',
+      },
+      {
+         label: 'empty title with comment',
+         key: 'title',
+         frontmatter: 'okf_version: "0.2"\ntitle: # empty note\ndescription: Desc.\nlicense: CC-BY-4.0',
+      },
+      {
+         label: 'empty okf_version',
+         key: 'okf_version',
+         frontmatter: 'okf_version:\ntitle: Old\ndescription: Desc.\nlicense: CC-BY-4.0',
+      },
+      {
+         label: 'anchor on title',
+         key: 'title',
+         frontmatter: 'okf_version: "0.2"\ntitle: &a "Old"\ndescription: Desc.\nlicense: CC-BY-4.0',
+      },
+      {
+         label: 'alias on title',
+         key: 'title',
+         frontmatter: 'okf_version: "0.2"\nx-ref: &a "Old"\ntitle: *a\ndescription: Desc.\nlicense: CC-BY-4.0',
+      },
+      {
+         label: 'literal block scalar on title',
+         key: 'title',
+         frontmatter: 'okf_version: "0.2"\ntitle: |-\n  Old\ndescription: Desc.\nlicense: CC-BY-4.0',
+      },
+      {
+         label: 'folded block scalar on title',
+         key: 'title',
+         frontmatter: 'okf_version: "0.2"\ntitle: >-\n  Old\ndescription: Desc.\nlicense: CC-BY-4.0',
+      },
+      {
+         label: 'multi-line quoted scalar on title',
+         key: 'title',
+         frontmatter: 'okf_version: "0.2"\ntitle: "Old\n  line 2"\ndescription: Desc.\nlicense: CC-BY-4.0',
+      },
+      {
+         label: 'flow mapping root',
+         key: 'okf_version',
+         frontmatter: '{ okf_version: "0.2", title: "Old" }',
+      },
+      {
+         label: 'indented root mapping',
+         key: 'okf_version',
+         frontmatter: '  okf_version: "0.2"\n  title: "Old"\n  description: Desc.\n  license: CC-BY-4.0',
+      },
+   ])(
+      'reports C010 with generalised message and leaves index.md unchanged for $label',
+      async ({ key, frontmatter }) => {
+         const files: Record<string, string> = {
+            'index.md': `---\n${frontmatter}\n---\n\n# Contents\n`,
+         }
+         const fs = new MemoryBundleFileSystem(files)
+         const plan = await OkfContent.convert(
+            fs,
+            { to: '0.3', root: { title: 'New Title', description: 'Desc.', license: 'CC-BY-4.0' } },
+            CTX
+         )
+
+         expect(plan.changes.find((c) => c.path === 'index.md')).toBeUndefined()
+         const c010 = plan.findings.filter((f) => f.code === 'C010')
+         expect(c010.length).toBe(1)
+         expect(c010[0].level).toBe('error')
+         expect(c010[0].file).toBe('index.md')
+         expect(c010[0].key).toBe(key)
+         expect(c010[0].message).toMatch(
+            new RegExp(`^${key} in index\\.md cannot be updated in place \\([^)]+\\); update it by hand and convert again$`)
+         )
+
+         const targetFs = new MemoryBundleFileSystem(files)
+         await expect(OkfContent.applyPlan(targetFs, plan)).rejects.toThrow(/C010/)
+         expect(await targetFs.read('index.md')).toBe(files['index.md'])
+      }
+   )
+
+   it.each([
+      {
+         label: 'empty hash without comment',
+         frontmatter: [
+            'type: Table',
+            'title: Orders',
+            `${contentHashKey()}:`,
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         ].join('\n'),
+      },
+      {
+         label: 'empty hash with comment',
+         frontmatter: [
+            'type: Table',
+            'title: Orders',
+            `${contentHashKey()}: # hash note`,
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         ].join('\n'),
+      },
+      {
+         label: 'anchor on hash',
+         frontmatter: [
+            'type: Table',
+            'title: Orders',
+            `${contentHashKey()}: &h "sha256:0000000000000000000000000000000000000000000000000000000000000000"`,
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         ].join('\n'),
+      },
+      {
+         label: 'alias on hash',
+         frontmatter: [
+            'type: Table',
+            'title: Orders',
+            'x-ref: &h "sha256:0000000000000000000000000000000000000000000000000000000000000000"',
+            `${contentHashKey()}: *h`,
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         ].join('\n'),
+      },
+      {
+         label: 'block scalar on hash',
+         frontmatter: [
+            'type: Table',
+            'title: Orders',
+            `${contentHashKey()}: |-`,
+            '  sha256:0000000000000000000000000000000000000000000000000000000000000000',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         ].join('\n'),
+      },
+      {
+         label: 'flow mapping concept',
+         frontmatter: '{ type: Table, title: "Orders" }',
+      },
+      {
+         label: 'indented root mapping concept',
+         frontmatter: [
+            '  type: Table',
+            '  title: Orders',
+            '  generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         ].join('\n'),
+      },
+   ])(
+      'reports C010 and reverts concept byte for byte when content hash cannot be spliced ($label)',
+      async ({ frontmatter }) => {
+         const hashKey = contentHashKey()
+         const files: Record<string, string> = {
+            'index.md': '# Contents\n',
+            'references/orders.sql': 'SELECT 1;\n',
+            'tables/orders.md': `---\n${frontmatter}\n---\n\nSee [sql](references/orders.sql).\n`,
+         }
+         const fs = new MemoryBundleFileSystem(files)
+         const plan = await OkfContent.convert(
+            fs,
+            { to: '0.3', root: { title: 'Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+            CTX_WITH_HASH
+         )
+
+         expect(plan.changes.find((c) => c.path === 'tables/orders.md')).toBeUndefined()
+         const c010 = plan.findings.filter((f) => f.code === 'C010' && f.file === 'tables/orders.md')
+         expect(c010.length).toBe(1)
+         expect(c010[0].level).toBe('error')
+         expect(c010[0].key).toBe(hashKey)
+         expect(c010[0].message).toMatch(
+            new RegExp(
+               `^${hashKey} in tables/orders\\.md cannot be updated in place \\([^)]+\\); update it by hand and convert again$`
+            )
+         )
+
+         const targetFs = new MemoryBundleFileSystem(files)
+         await expect(OkfContent.applyPlan(targetFs, plan)).rejects.toThrow(/C010/)
+      }
+   )
+
+   it.each([
+      {
+         label: 'anchor on path field',
+         frontmatter: [
+            'type: Table',
+            'title: Orders',
+            'resource: &r "references/orders.sql"',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         ].join('\n'),
+      },
+      {
+         label: 'alias on path field',
+         frontmatter: [
+            'type: Table',
+            'title: Orders',
+            'x-ref: &r "references/orders.sql"',
+            'resource: *r',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         ].join('\n'),
+      },
+      {
+         label: 'folded block scalar on path field',
+         frontmatter: [
+            'type: Table',
+            'title: Orders',
+            'resource: >-',
+            '  references/orders.sql',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         ].join('\n'),
+      },
+      {
+         label: 'indented root mapping on path field',
+         frontmatter: [
+            '  type: Table',
+            '  title: Orders',
+            '  resource: references/orders.sql',
+            '  generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+         ].join('\n'),
+      },
+   ])(
+      'reports C013 warning and leaves concept unchanged for $label',
+      async ({ frontmatter }) => {
+         const files: Record<string, string> = {
+            'index.md': '# Contents\n',
+            'references/orders.sql': 'SELECT 1;\n',
+            'tables/orders.md': `---\n${frontmatter}\n---\n\nSee [sql](references/orders.sql).\n`,
+         }
+         const plan = await OkfContent.convert(
+            new MemoryBundleFileSystem(files),
+            { to: '0.3', root: { title: 'Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+            CTX
+         )
+
+         expect(plan.changes.find((c) => c.path === 'tables/orders.md')).toBeUndefined()
+         expect(plan.findings.filter((f) => f.code === 'C010')).toEqual([])
+         const c013 = plan.findings.filter((f) => f.code === 'C013' && f.file === 'tables/orders.md')
+         expect(c013.length).toBe(1)
+         expect(c013[0].level).toBe('warning')
+         expect(c013[0].key).toBe('resource')
+      }
+   )
+
+   it('inserts content hash as JSON.stringify and preserves plain or single-quoted existing hash style', async () => {
+      const hashKey = contentHashKey()
+      const dummyHash = 'sha256:0000000000000000000000000000000000000000000000000000000000000000'
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'references/orders.sql': 'SELECT 1;\n',
+         'tables/inserted.md': [
+            '---',
+            'type: Table',
+            'title: Inserted',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'See [sql](references/orders.sql).',
+            '',
+         ].join('\n'),
+         'tables/plain.md': [
+            '---',
+            'type: Table',
+            'title: Plain',
+            `${hashKey}: ${dummyHash}`,
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'See [sql](references/orders.sql).',
+            '',
+         ].join('\n'),
+         'tables/single.md': [
+            '---',
+            'type: Table',
+            'title: Single',
+            `${hashKey}: '${dummyHash}'`,
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'See [sql](references/orders.sql).',
+            '',
+         ].join('\n'),
+      }
+      const plan = await OkfContent.convert(
+         new MemoryBundleFileSystem(files),
+         { to: '0.3', root: { title: 'Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+         CTX_WITH_HASH
+      )
+
+      const insertedAfter = plan.changes.find((c) => c.path === 'tables/inserted.md')?.after
+      const plainAfter = plan.changes.find((c) => c.path === 'tables/plain.md')?.after
+      const singleAfter = plan.changes.find((c) => c.path === 'tables/single.md')?.after
+      expect(insertedAfter).toMatch(new RegExp(`${hashKey}: "sha256:[0-9a-f]{64}"\\n`))
+      expect(plainAfter).toMatch(new RegExp(`${hashKey}: sha256:[0-9a-f]{64}\\n`))
+      expect(singleAfter).toMatch(new RegExp(`${hashKey}: 'sha256:[0-9a-f]{64}'\\n`))
    })
 })

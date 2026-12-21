@@ -5,6 +5,7 @@
  */
 
 import { OkfFormatError } from '@quatrain/okf'
+import { isMap, parseDocument } from 'yaml'
 import {
    bundleDirname,
    contentHashKey,
@@ -29,15 +30,39 @@ const CTX_WITH_HASH: OkfActionContextInterface = {
 
 const FRONTMATTER_START_RE = /^\ufeff?---[ \t]*\r?\n/
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
-const YAML_PLAIN_UNSAFE_START_RE = /^[-?:,\[\]{}#&*!|>'"%@` ]/
+const NUMBER_OR_BOOL_STRINGS = ['.5', '12.', '1e3', 'true', '0x1F'] as const
+const NUMBER_OR_BOOL_ASSET_FILES = ['12.', '1e3', 'true', '0x1F'] as const
+
+function readsBackAsPlainString(value: string): boolean {
+   if (
+      value === '' ||
+      /[\r\n\u0085\u2028\u2029\x00-\x1f\x7f]/.test(value) ||
+      value.trim() !== value
+   ) {
+      return false
+   }
+   const doc = parseDocument(`k: ${value}\n`, {
+      version: '1.2',
+      schema: 'core',
+      uniqueKeys: true,
+      prettyErrors: false,
+   })
+   if (doc.errors.length > 0 || !isMap(doc.contents)) {
+      return false
+   }
+   const data = doc.toJS() as Record<string, unknown>
+   return typeof data?.k === 'string' && data.k === value
+}
 
 interface ExpectedSpanInterface {
    start: number
    end: number
-   kind: 'target' | 'strip' | 'root-version' | 'hash' | 'parent-bullet'
+   kind: 'target' | 'strip' | 'root-version' | 'root-meta' | 'hash' | 'parent-bullet'
    /** kind 'target': bundle path the author meant (the file the generator linked to),
     *  or null when the generator deliberately wrote a missing, escaping or external value. */
    intended?: string | null
+   /** kind 'root-meta': expected unquoted string value after conversion. */
+   expectedValue?: string
    /** kind 'parent-bullet': expected replacement text when the sub-index is stripped. */
    expectedBullet?: string
    /** kind 'parent-bullet': sub-index path whose stripping triggers this bullet change. */
@@ -49,6 +74,7 @@ interface ExpectedSpanInterface {
 interface GeneratedFileInterface {
    text: string
    spans: ExpectedSpanInterface[]
+   requiredFindings?: string[]
 }
 
 interface GeneratedBundleInterface {
@@ -89,6 +115,7 @@ class SpanBuilder {
       kind: ExpectedSpanInterface['kind'],
       extra?: {
          intended?: string | null
+         expectedValue?: string
          expectedBullet?: string
          subIndexFile?: string
          hasMovableMeta?: boolean
@@ -163,7 +190,7 @@ function pickTarget(
    ambiguousName?: string
 ): PickedTargetInterface {
    const suffix = pick(rng, ['', '#sec', '?q=1', '?q=1#sec'])
-   const kind = randInt(rng, 0, 7)
+   const kind = randInt(rng, 0, 8)
    if (kind === 0 && sameDirNames.length > 0) {
       const name = pick(rng, sameDirNames)
       return {
@@ -190,6 +217,13 @@ function pickTarget(
    if (kind === 6 && ambiguousName !== undefined && fileDir !== '') {
       return { raw: `${ambiguousName}${suffix}`, intended: ambiguousName }
    }
+   if (kind === 7) {
+      const special = pick(rng, NUMBER_OR_BOOL_STRINGS)
+      if (special === '.5') {
+         return { raw: 'references/schema.sql?v=.5', intended: 'references/schema.sql' }
+      }
+      return { raw: `${special}${suffix}`, intended: special }
+   }
    if (otherPaths.length > 0) {
       const targetPath = pick(rng, otherPaths)
       return { raw: `./${targetPath}${suffix}`, intended: targetPath }
@@ -213,11 +247,7 @@ function appendYamlTargetScalar(
    rng: () => number,
    target: PickedTargetInterface
 ): void {
-   const canBePlain =
-      target.raw.length > 0 &&
-      !YAML_PLAIN_UNSAFE_START_RE.test(target.raw) &&
-      !target.raw.includes(': ') &&
-      !target.raw.includes(' #')
+   const canBePlain = readsBackAsPlainString(target.raw)
    const style = canBePlain ? randInt(rng, 0, 2) : randInt(rng, 1, 2)
    if (style === 0) {
       b.addSpan(target.raw, 'target', { intended: target.intended })
@@ -347,25 +377,73 @@ function generateConceptFile(
       ? pickTarget(rng, fileDir, sameDirNames, otherPaths, ambiguousName)
       : undefined
 
-   // Top-level flow mapping with comments
-   if (chance(rng, 0.12)) {
-      b.append(`${fence}${eol}`)
-      if (chance(rng, 0.5)) {
+   // Uneditable rewritable path field: plain preserved text + required C013
+   if (otherPaths.length > 0 && chance(rng, 0.14)) {
+      const targetPath = pick(rng, otherPaths)
+      const uneditableKind = randInt(rng, 0, 4)
+      b.append(`---${eol}`)
+      if (uneditableKind === 0) {
          b.append(`# flow mapping note${eol}`)
+         b.append(
+            `{ ${quoteKey(rng, 'type')}: Table, ${quoteKey(rng, 'title')}: "${title}", ${quoteKey(rng, 'resource')}: ${JSON.stringify(targetPath)} } # flow comment${eol}`
+         )
+      } else if (uneditableKind === 1) {
+         b.append(`  type: Table${eol}`)
+         b.append(`  title: "${title}"${eol}`)
+         b.append(`  resource: ${JSON.stringify(targetPath)}${eol}`)
+         b.append(`  generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`)
+      } else if (uneditableKind === 2) {
+         b.append(`type: Table${eol}`)
+         b.append(`title: "${title}"${eol}`)
+         b.append(`resource: &ref ${JSON.stringify(targetPath)}${eol}`)
+         b.append(`generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`)
+      } else if (uneditableKind === 3) {
+         b.append(`type: Table${eol}`)
+         b.append(`title: "${title}"${eol}`)
+         b.append(`x-acme-ref: &ref ${JSON.stringify(targetPath)}${eol}`)
+         b.append(`resource: *ref${eol}`)
+         b.append(`generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`)
+      } else {
+         b.append(`type: Table${eol}`)
+         b.append(`title: "${title}"${eol}`)
+         b.append(`resource: |-${eol}`)
+         b.append(`  ${targetPath}${eol}`)
+         b.append(`generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`)
       }
-      b.append(`{ ${quoteKey(rng, 'type')}: Table, ${quoteKey(rng, 'title')}: "${title}", ${quoteKey(rng, 'x-acme-rank')}: ${randInt(rng, 1, 99)}`)
-      if (resourceTarget !== undefined) {
-         b.append(`, ${quoteKey(rng, 'resource')}: "`)
-         b.addSpan(resourceTarget.raw, 'target', { intended: resourceTarget.intended })
-         b.append(`"`)
+      b.append(`---${eol}${eol}See [target](${targetPath}).${finalNewline ? eol : ''}`)
+      return { ...b.build(), requiredFindings: ['C013'] }
+   }
+
+   // Uneditable content hash on a modified concept: plain preserved text + required C010
+   if (withHashSpan && otherPaths.length > 0 && chance(rng, 0.16)) {
+      const targetPath = pick(rng, otherPaths)
+      const hashKey = contentHashKey()
+      const dummyHash = 'sha256:0000000000000000000000000000000000000000000000000000000000000000'
+      const uneditableHashKind = randInt(rng, 0, 5)
+      b.append(`---${eol}`)
+      if (uneditableHashKind === 0) {
+         b.append(`type: Table${eol}title: "${title}"${eol}${hashKey}:${eol}`)
+         b.append(`generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`)
+      } else if (uneditableHashKind === 1) {
+         b.append(`type: Table${eol}title: "${title}"${eol}${hashKey}: # empty hash${eol}`)
+         b.append(`generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`)
+      } else if (uneditableHashKind === 2) {
+         b.append(`type: Table${eol}title: "${title}"${eol}${hashKey}: &ref "${dummyHash}"${eol}`)
+         b.append(`generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`)
+      } else if (uneditableHashKind === 3) {
+         b.append(
+            `type: Table${eol}title: "${title}"${eol}x-acme-ref: &ref "${dummyHash}"${eol}${hashKey}: *ref${eol}`
+         )
+         b.append(`generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`)
+      } else if (uneditableHashKind === 4) {
+         b.append(`type: Table${eol}title: "${title}"${eol}${hashKey}: |-${eol}  ${dummyHash}${eol}`)
+         b.append(`generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`)
+      } else {
+         b.append(`  type: Table${eol}  title: "${title}"${eol}`)
+         b.append(`  generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`)
       }
-      b.append(` } # flow comment${eol}`)
-      if (withHashSpan) {
-         b.addSpan('', 'hash')
-      }
-      b.append(`${fence}${eol}${eol}`)
-      appendBody(b, rng, fileDir, sameDirNames, otherPaths, ambiguousName, eol, finalNewline)
-      return b.build()
+      b.append(`---${eol}${eol}See [target](${targetPath}).${finalNewline ? eol : ''}`)
+      return { ...b.build(), requiredFindings: ['C010'] }
    }
 
    b.append(`${fence}${eol}`)
@@ -407,6 +485,16 @@ function generateConceptFile(
    if (chance(rng, 0.3)) {
       b.append(`${quoteKey(rng, 'x-acme-empty')}: ${chance(rng, 0.5) ? 'null' : '~'}${eol}`)
    }
+   if (chance(rng, 0.3)) {
+      b.append(`${quoteKey(rng, 'x-acme-blank')}:${eol}`)
+   }
+   if (chance(rng, 0.3)) {
+      b.append(`${quoteKey(rng, 'x-acme-blank-note')}: # empty scalar comment${eol}`)
+   }
+   if (chance(rng, 0.3)) {
+      b.append(`x-acme-anchor: &ref "anchored"${eol}`)
+      b.append(`x-acme-alias: *ref${eol}`)
+   }
    b.append(
       `${quoteKey(rng, 'generated')}: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }${eol}`
    )
@@ -440,6 +528,10 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
    const assetPath = 'references/schema.sql'
    files[assetPath] = 'SELECT 1;\n'
    spansByFile[assetPath] = []
+   for (const specialAsset of NUMBER_OR_BOOL_ASSET_FILES) {
+      files[specialAsset] = `asset ${specialAsset}\n`
+      spansByFile[specialAsset] = []
+   }
 
    // Ambiguous target fixture: shared.md exists at root AND in each sub-directory
    const ambiguousName = 'shared.md'
@@ -476,8 +568,8 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
    }
 
    const rootOptions = {
-      title: `Acme ${seed}`,
-      description: `Bundle ${seed}.`,
+      title: chance(rng, 0.4) ? pick(rng, NUMBER_OR_BOOL_STRINGS) : `Acme ${seed}`,
+      description: chance(rng, 0.3) ? pick(rng, NUMBER_OR_BOOL_STRINGS) : `Bundle ${seed}.`,
       license: 'CC-BY-4.0',
    }
 
@@ -533,7 +625,7 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
    const rootBuilder = new SpanBuilder()
    const rootEol = chance(rng, 0.3) ? '\r\n' : '\n'
    const rootBom = chance(rng, 0.15) ? '\ufeff' : ''
-   const rootKind = randInt(rng, 0, 5)
+   const rootKind = randInt(rng, 0, 7)
 
    rootBuilder.append(rootBom)
    if (rootKind === 0) {
@@ -541,12 +633,37 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
       rootBuilder.append(`---${rootEol}title: [unclosed${rootEol}---${rootEol}${rootEol}`)
    } else if (rootKind === 1) {
       // Flow-mapping root frontmatter (triggers C010)
-      rootBuilder.append(`---${rootEol}{ okf_version: "0.2", title: "${rootOptions.title}" } # flow${rootEol}---${rootEol}${rootEol}`)
-   } else if (rootKind === 2 || rootKind === 3) {
+      rootBuilder.append(
+         `---${rootEol}{ okf_version: "0.2", title: ${JSON.stringify(rootOptions.title)} } # flow${rootEol}---${rootEol}${rootEol}`
+      )
+      requiredFindingsByFile['index.md'] = ['C010']
+   } else if (rootKind === 2) {
+      // Indented root mapping (triggers C010)
+      rootBuilder.append(
+         `---${rootEol}  okf_version: "0.2"${rootEol}  title: "Old Title"${rootEol}  description: "Old desc."${rootEol}  license: CC-BY-4.0${rootEol}---${rootEol}${rootEol}`
+      )
+      requiredFindingsByFile['index.md'] = ['C010']
+   } else if (rootKind === 3) {
+      // Uneditable root scalar (empty, anchor, alias, or block scalar -> triggers C010)
+      const uneditableRootKind = randInt(rng, 0, 4)
+      rootBuilder.append(`---${rootEol}okf_version: "0.2"${rootEol}`)
+      if (uneditableRootKind === 0) {
+         rootBuilder.append(`title:${rootEol}`)
+      } else if (uneditableRootKind === 1) {
+         rootBuilder.append(`title: # empty title${rootEol}`)
+      } else if (uneditableRootKind === 2) {
+         rootBuilder.append(`title: &ref "Old Title"${rootEol}`)
+      } else if (uneditableRootKind === 3) {
+         rootBuilder.append(`x-acme-ref: &ref "Old Title"${rootEol}title: *ref${rootEol}`)
+      } else {
+         rootBuilder.append(`title: |-${rootEol}  Old Title${rootEol}`)
+      }
+      rootBuilder.append(`description: "Old desc."${rootEol}license: CC-BY-4.0${rootEol}---${rootEol}${rootEol}`)
+      requiredFindingsByFile['index.md'] = ['C010']
+   } else if (rootKind === 4 || rootKind === 5) {
       // Valid block frontmatter (with or without okf_version)
-      const rootFence = chance(rng, 0.05) ? '--- ' : '---'
-      rootBuilder.append(`${rootFence}${rootEol}`)
-      if (rootKind === 2) {
+      rootBuilder.append(`---${rootEol}`)
+      if (rootKind === 4) {
          const verStyle = randInt(rng, 0, 2)
          const verRaw = verStyle === 0 ? '"0.2"' : verStyle === 1 ? "'0.2'" : '0.2'
          rootBuilder.append(`${quoteKey(rng, 'okf_version')}: `)
@@ -555,14 +672,38 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
       } else {
          rootBuilder.addSpan('', 'root-version')
       }
-      rootBuilder.append(`${quoteKey(rng, 'title')}: "${rootOptions.title}"${chance(rng, 0.4) ? ' # title' : ''}${rootEol}`)
-      rootBuilder.append(`${quoteKey(rng, 'description')}: "${rootOptions.description}"${rootEol}`)
+      if (chance(rng, 0.6)) {
+         const titleStyle = randInt(rng, 0, 2)
+         const oldTitle = titleStyle === 0 ? 'Old Title' : titleStyle === 1 ? "'Old Title'" : '"Old Title"'
+         rootBuilder.append(`${quoteKey(rng, 'title')}: `)
+         rootBuilder.addSpan(oldTitle, 'root-meta', { expectedValue: rootOptions.title })
+         rootBuilder.append(`${chance(rng, 0.4) ? ' # title' : ''}${rootEol}`)
+      } else {
+         rootBuilder.append(
+            `${quoteKey(rng, 'title')}: ${JSON.stringify(rootOptions.title)}${chance(rng, 0.4) ? ' # title' : ''}${rootEol}`
+         )
+      }
+      if (chance(rng, 0.5)) {
+         const descStyle = randInt(rng, 0, 2)
+         const oldDesc = descStyle === 0 ? 'Old desc.' : descStyle === 1 ? "'Old desc.'" : '"Old desc."'
+         rootBuilder.append(`${quoteKey(rng, 'description')}: `)
+         rootBuilder.addSpan(oldDesc, 'root-meta', { expectedValue: rootOptions.description })
+         rootBuilder.append(rootEol)
+      } else {
+         rootBuilder.append(`${quoteKey(rng, 'description')}: ${JSON.stringify(rootOptions.description)}${rootEol}`)
+      }
       rootBuilder.append(`${quoteKey(rng, 'license')}: ${rootOptions.license}${rootEol}`)
       if (chance(rng, 0.6)) {
          rootBuilder.append(`x-acme-custom: ${randInt(rng, 1, 50)} # custom root key${rootEol}`)
          rootBuilder.append(`"x-acme-\\"quoted\\"": "root-val"${rootEol}`)
       }
-      rootBuilder.append(`${rootFence}${rootEol}${rootEol}`)
+      if (chance(rng, 0.3)) {
+         rootBuilder.append(`x-acme-blank:${rootEol}x-acme-blank-note: # empty${rootEol}`)
+      }
+      if (chance(rng, 0.3)) {
+         rootBuilder.append(`x-acme-anchor: &ref "root-anchored"${rootEol}x-acme-alias: *ref${rootEol}`)
+      }
+      rootBuilder.append(`---${rootEol}${rootEol}`)
    } else {
       // No frontmatter
       rootBuilder.addSpan('', 'root-version')
@@ -625,7 +766,11 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
       for (const name of names) {
          const path = `${dir}/${name}`
          const sameDirNames = names.filter((n) => n !== name)
-         const otherPaths = [assetPath, ...allConceptPaths.filter((p) => !p.startsWith(`${dir}/`))]
+         const otherPaths = [
+            assetPath,
+            ...NUMBER_OR_BOOL_ASSET_FILES,
+            ...allConceptPaths.filter((p) => !p.startsWith(`${dir}/`)),
+         ]
          const concept = generateConceptFile(
             rng,
             `Title ${name}`,
@@ -637,6 +782,9 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
          )
          files[path] = concept.text
          spansByFile[path] = concept.spans
+         if (concept.requiredFindings && concept.requiredFindings.length > 0) {
+            requiredFindingsByFile[path] = concept.requiredFindings
+         }
       }
    }
 
@@ -788,11 +936,12 @@ function checkFile(
                      (f) =>
                         f.code === 'C001' ||
                         f.code === 'C007' ||
+                        f.code === 'C010' ||
                         f.code === 'C012' ||
                         f.code === 'C013'
                   )
                   if (!hasFinding) {
-                     return `P-SPANS failed on ${path} (offset ${span.start}): kept target '${orig}' resolves to '${v03Path}' != intended '${span.intended}' without C001/C007/C012/C013`
+                     return `P-SPANS failed on ${path} (offset ${span.start}): kept target '${orig}' resolves to '${v03Path}' != intended '${span.intended}' without C001/C007/C010/C012/C013`
                   }
                }
             }
@@ -900,7 +1049,7 @@ function checkFile(
                for (const key of ['title', 'description', 'license'] as const) {
                   const value = context.rootOptions[key]
                   if (value !== undefined && value !== '') {
-                     fmLines.push(`${key}: ${value}`)
+                     fmLines.push(`${key}: ${JSON.stringify(value)}`)
                   }
                }
             }
@@ -909,6 +1058,30 @@ function checkFile(
                return `P-SPANS failed on ${path} (offset ${span.start}): inserted root frontmatter block was '${actual}' != expected '${expected}'`
             }
          }
+      } else if (span.kind === 'root-meta') {
+         const hasC010 = fileFindings.some((f) => f.code === 'C010')
+         if (hasC010) {
+            if (actual !== orig) {
+               return `P-SPANS failed on ${path} (offset ${span.start}): root-meta changed despite C010`
+            }
+            continue
+         }
+         const expectedValue = span.expectedValue!
+         let expected: string
+         if (orig.startsWith("'") && !expectedValue.includes("'")) {
+            expected = `'${expectedValue}'`
+         } else if (
+            !orig.startsWith('"') &&
+            !orig.startsWith("'") &&
+            readsBackAsPlainString(expectedValue)
+         ) {
+            expected = expectedValue
+         } else {
+            expected = JSON.stringify(expectedValue)
+         }
+         if (actual !== expected) {
+            return `P-SPANS failed on ${path} (offset ${span.start}): root-meta '${actual}' != expected '${expected}'`
+         }
       } else if (span.kind === 'hash') {
          if (actual === '') {
             continue
@@ -916,7 +1089,7 @@ function checkFile(
          if (!context.hashEnabled) {
             return `P-SPANS failed on ${path} (offset ${span.start}): unexpected hash line when contentHash is false`
          }
-         const hashRe = new RegExp(`^${contentHashKey()}: sha256:[0-9a-f]{64}\\r?\\n$`)
+         const hashRe = new RegExp(`^${contentHashKey()}: "sha256:[0-9a-f]{64}"\\r?\\n$`)
          if (!hashRe.test(actual)) {
             return `P-SPANS failed on ${path} (offset ${span.start}): unexpected hash insertion '${actual}'`
          }

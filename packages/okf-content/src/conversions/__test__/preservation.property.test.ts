@@ -11,7 +11,7 @@ import {
    MemoryBundleFileSystem,
    OkfActionContextInterface,
    OkfContent,
-   OkfPlanInterface,
+   OkfFindingInterface,
    okfV0_3,
    resolveBundleValue,
 } from '../../index'
@@ -42,6 +42,8 @@ interface ExpectedSpanInterface {
    expectedBullet?: string
    /** kind 'parent-bullet': sub-index path whose stripping triggers this bullet change. */
    subIndexFile?: string
+   /** kind 'strip': true when a sub-directory index frontmatter carries title or description to move. */
+   hasMovableMeta?: boolean
 }
 
 interface GeneratedFileInterface {
@@ -52,7 +54,17 @@ interface GeneratedFileInterface {
 interface GeneratedBundleInterface {
    files: Record<string, string>
    spansByFile: Record<string, ExpectedSpanInterface[]>
+   requiredFindingsByFile: Record<string, string[]>
    rootOptions: { title: string; description: string; license: string }
+}
+
+interface CheckFileContextInterface {
+   hashEnabled: boolean
+   allSpans: Map<string, ExpectedSpanInterface[]>
+   convertedFiles: Map<string, string>
+   originalFiles?: Map<string, string>
+   requiredFindings?: readonly string[]
+   rootOptions?: { title: string; description: string; license: string }
 }
 
 interface PickedTargetInterface {
@@ -75,7 +87,12 @@ class SpanBuilder {
    addSpan(
       chunk: string,
       kind: ExpectedSpanInterface['kind'],
-      extra?: { intended?: string | null; expectedBullet?: string; subIndexFile?: string }
+      extra?: {
+         intended?: string | null
+         expectedBullet?: string
+         subIndexFile?: string
+         hasMovableMeta?: boolean
+      }
    ): this {
       const start = this.text.length
       this.text += chunk
@@ -405,6 +422,7 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
    const rng = mulberry32(seed)
    const files: Record<string, string> = {}
    const spansByFile: Record<string, ExpectedSpanInterface[]> = {}
+   const requiredFindingsByFile: Record<string, string[]> = {}
    const dirPool = ['tables', 'guides']
    const dirCount = randInt(rng, 1, 2)
    const dirs = dirPool.slice(0, dirCount)
@@ -481,11 +499,11 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
       } else if (subKind === 1) {
          b.append(`${subBom}---${subEol}title: [unclosed${subEol}---${subEol}${subEol}${subBody}`)
       } else if (subKind === 2) {
-         b.addSpan(
-            `${subBom}---${subEol}title: ${dir}${subEol}x-acme-owner: team${subEol}---${subEol}${subEol}`,
-            'strip'
+         b.append(
+            `${subBom}---${subEol}title: ${dir}${subEol}x-acme-owner: team${subEol}---${subEol}${subEol}`
          )
          b.append(subBody)
+         requiredFindingsByFile[`${dir}/index.md`] = ['C009']
       } else {
          const subFence = chance(rng, 0.06) ? '--- ' : '---'
          const subTitle = dir.toUpperCase()
@@ -495,12 +513,14 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
          if (subDesc !== undefined) {
             subFmLines.push(`${quoteKey(rng, 'description')}: "${subDesc}"`)
          }
+         const hasMovableMeta = subFence === '---'
          b.addSpan(
             `${subBom}${subFence}${subEol}${subFmLines.join(subEol)}${subEol}${subFence}${subEol}${subEol}`,
-            'strip'
+            'strip',
+            hasMovableMeta ? { hasMovableMeta: true } : undefined
          )
          b.append(subBody)
-         if (subFence === '---') {
+         if (hasMovableMeta) {
             subIndexMeta.set(dir, { title: subTitle, description: subDesc })
          }
       }
@@ -646,7 +666,7 @@ function generateBundle(seed: number, withHashSpan: boolean): GeneratedBundleInt
       spansByFile['log.md'] = built.spans
    }
 
-   return { files, spansByFile, rootOptions }
+   return { files, spansByFile, requiredFindingsByFile, rootOptions }
 }
 
 function fail(seed: number, message: string): never {
@@ -654,18 +674,19 @@ function fail(seed: number, message: string): never {
 }
 
 function extractSpanReplacements(
-   seed: number,
    path: string,
    before: string,
    after: string,
    spans: ExpectedSpanInterface[]
-): string[] {
+): { replacements: string[] } | { error: string } {
    if (spans.length === 0) {
       if (after !== before) {
          const offset = firstDiffOffset(before, after)
-         fail(seed, `P-SPANS failed on ${path} (first diff at offset ${offset}): file has no editable spans but changed`)
+         return {
+            error: `P-SPANS failed on ${path} (first diff at offset ${offset}): file has no editable spans but changed`,
+         }
       }
-      return []
+      return { replacements: [] }
    }
 
    const outsides: string[] = []
@@ -680,15 +701,20 @@ function extractSpanReplacements(
    const firstOutside = outsides[0]
    if (!after.startsWith(firstOutside)) {
       const offset = firstDiffOffset(firstOutside, after)
-      fail(seed, `P-SPANS failed on ${path} (first diff at offset ${offset}): prefix outside0 was modified`)
+      return {
+         error: `P-SPANS failed on ${path} (first diff at offset ${offset}): prefix outside0 was modified`,
+      }
    }
 
    let pos = firstOutside.length
    const lastOutside = outsides[outsides.length - 1]
    const tailStart = after.length - lastOutside.length
    if (tailStart < pos || after.slice(tailStart) !== lastOutside) {
-      const offset = tailStart < pos ? pos : tailStart + firstDiffOffset(lastOutside, after.slice(tailStart))
-      fail(seed, `P-SPANS failed on ${path} (first diff at offset ${offset}): suffix outside${spans.length} was modified`)
+      const offset =
+         tailStart < pos ? pos : tailStart + firstDiffOffset(lastOutside, after.slice(tailStart))
+      return {
+         error: `P-SPANS failed on ${path} (first diff at offset ${offset}): suffix outside${spans.length} was modified`,
+      }
    }
 
    for (let i = 1; i < outsides.length - 1; i += 1) {
@@ -696,7 +722,11 @@ function extractSpanReplacements(
       if (outside === '') {
          // Adjacent zero-width spans (e.g. multiple appended parent-bullets at EOF)
          const nextSpan = spans[i - 1]
-         if (nextSpan.kind === 'parent-bullet' && nextSpan.expectedBullet && after.startsWith(nextSpan.expectedBullet, pos)) {
+         if (
+            nextSpan.kind === 'parent-bullet' &&
+            nextSpan.expectedBullet &&
+            after.startsWith(nextSpan.expectedBullet, pos)
+         ) {
             replacements.push(nextSpan.expectedBullet)
             pos += nextSpan.expectedBullet.length
          } else {
@@ -706,35 +736,45 @@ function extractSpanReplacements(
       }
       const found = after.indexOf(outside, pos)
       if (found < 0 || found > tailStart) {
-         fail(
-            seed,
-            `P-SPANS failed on ${path} (first diff at offset ${pos}): outside${i} was not preserved byte for byte`
-         )
+         return {
+            error: `P-SPANS failed on ${path} (first diff at offset ${pos}): outside${i} was not preserved byte for byte`,
+         }
       }
       replacements.push(after.slice(pos, found))
       pos = found + outside.length
    }
 
    replacements.push(after.slice(pos, tailStart))
-   return replacements
+   return { replacements }
 }
 
-function checkSpansProperty(
-   seed: number,
+function checkFile(
    path: string,
-   before: string,
-   after: string,
+   original: string,
    spans: ExpectedSpanInterface[],
-   plan: OkfPlanInterface,
-   hashEnabled: boolean
-): void {
-   const replacements = extractSpanReplacements(seed, path, before, after, spans)
+   converted: string,
+   findings: OkfFindingInterface[],
+   context: CheckFileContextInterface
+): string | undefined {
+   const extracted = extractSpanReplacements(path, original, converted, spans)
+   if ('error' in extracted) {
+      return extracted.error
+   }
+   const { replacements } = extracted
    const dir = bundleDirname(path)
-   const fileFindings = plan.findings.filter((f) => f.file === path)
+   const fileFindings = findings.filter((f) => f.file === path)
+
+   if (context.requiredFindings) {
+      for (const code of context.requiredFindings) {
+         if (!fileFindings.some((f) => f.code === code)) {
+            return `P-SPANS failed on ${path}: missing required finding ${code}`
+         }
+      }
+   }
 
    for (let i = 0; i < spans.length; i += 1) {
       const span = spans[i]
-      const orig = before.slice(span.start, span.end)
+      const orig = original.slice(span.start, span.end)
       const actual = replacements[i]
 
       if (span.kind === 'target') {
@@ -752,10 +792,7 @@ function checkSpansProperty(
                         f.code === 'C013'
                   )
                   if (!hasFinding) {
-                     fail(
-                        seed,
-                        `P-SPANS failed on ${path} (offset ${span.start}): kept target '${orig}' resolves to '${v03Path}' != intended '${span.intended}' without C001/C007/C012/C013`
-                     )
+                     return `P-SPANS failed on ${path} (offset ${span.start}): kept target '${orig}' resolves to '${v03Path}' != intended '${span.intended}' without C001/C007/C012/C013`
                   }
                }
             }
@@ -763,111 +800,162 @@ function checkSpansProperty(
          }
 
          if (!actual.startsWith('/')) {
-            fail(
-               seed,
-               `P-SPANS failed on ${path} (offset ${span.start}): rewritten target '${actual}' does not start with '/'`
-            )
+            return `P-SPANS failed on ${path} (offset ${span.start}): rewritten target '${actual}' does not start with '/'`
          }
          const origSuffixAt = orig.search(/[#?]/)
          const origSuffix = origSuffixAt < 0 ? '' : orig.slice(origSuffixAt)
          const actualSuffixAt = actual.search(/[#?]/)
          const actualSuffix = actualSuffixAt < 0 ? '' : actual.slice(actualSuffixAt)
          if (actualSuffix !== origSuffix) {
-            fail(
-               seed,
-               `P-SPANS failed on ${path} (offset ${span.start}): suffix '${actualSuffix}' != original '${origSuffix}'`
-            )
+            return `P-SPANS failed on ${path} (offset ${span.start}): suffix '${actualSuffix}' != original '${origSuffix}'`
          }
          const resolved = resolveBundleValue('', actual)
          if (resolved.kind !== 'bundle' || resolved.path !== span.intended) {
-            fail(
-               seed,
-               `P-SPANS failed on ${path} (offset ${span.start}): rewritten target '${actual}' resolves to '${resolved.kind === 'bundle' ? resolved.path : 'external'}' != intended '${span.intended}'`
-            )
+            return `P-SPANS failed on ${path} (offset ${span.start}): rewritten target '${actual}' resolves to '${resolved.kind === 'bundle' ? resolved.path : 'external'}' != intended '${span.intended}'`
          }
       } else if (span.kind === 'strip') {
          if (actual === '') {
+            if (span.hasMovableMeta) {
+               const parentDir = bundleDirname(dir)
+               const parentIndex = parentDir === '' ? 'index.md' : `${parentDir}/index.md`
+               const parentSpans = context.allSpans.get(parentIndex) ?? []
+               const bulletIdx = parentSpans.findIndex(
+                  (s) => s.kind === 'parent-bullet' && s.subIndexFile === path
+               )
+               if (bulletIdx < 0) {
+                  return `P-SPANS failed on ${path} (offset ${span.start}): stripped sub-index with movable metadata has no parent-bullet span in ${parentIndex}`
+               }
+               const bulletSpan = parentSpans[bulletIdx]
+               if (bulletSpan.expectedBullet === undefined) {
+                  return `P-SPANS failed on ${path} (offset ${span.start}): parent-bullet span in ${parentIndex} has no expectedBullet`
+               }
+               const parentConverted = context.convertedFiles.get(parentIndex)
+               if (parentConverted === undefined) {
+                  return `P-SPANS failed on ${path} (offset ${span.start}): parent index ${parentIndex} is missing from convertedFiles`
+               }
+               if (context.originalFiles?.has(parentIndex)) {
+                  const parentOriginal = context.originalFiles.get(parentIndex)!
+                  const parentExtracted = extractSpanReplacements(
+                     parentIndex,
+                     parentOriginal,
+                     parentConverted,
+                     parentSpans
+                  )
+                  if ('error' in parentExtracted) {
+                     return `P-SPANS failed on ${path} (offset ${span.start}): parent index ${parentIndex} failed span extraction (${parentExtracted.error})`
+                  }
+                  const actualBullet = parentExtracted.replacements[bulletIdx]
+                  if (actualBullet !== bulletSpan.expectedBullet) {
+                     return `P-SPANS failed on ${path} (offset ${span.start}): parent bullet in ${parentIndex} is '${actualBullet}' != expected '${bulletSpan.expectedBullet}'`
+                  }
+               } else {
+                  const expectedLine = bulletSpan.expectedBullet.replace(/\r?\n$/, '')
+                  const hasLine = parentConverted
+                     .split('\n')
+                     .some((line) => line.replace(/\r$/, '') === expectedLine)
+                  if (!hasLine) {
+                     return `P-SPANS failed on ${path} (offset ${span.start}): parent index ${parentIndex} does not contain expected bullet '${expectedLine}'`
+                  }
+               }
+            }
             continue
          }
          if (actual === orig) {
             const hasFinding =
                fileFindings.some(
-                  (f) => f.code === 'C006' || f.code === 'C008' || f.code === 'C009' || f.code === 'C011'
+                  (f) => f.code === 'C006' || f.code === 'C008' || f.code === 'C011'
                ) ||
-               plan.findings.some((f) => f.file === 'index.md' && (f.code === 'C006' || f.code === 'C010'))
+               findings.some((f) => f.file === 'index.md' && (f.code === 'C006' || f.code === 'C010'))
             if (!hasFinding) {
-               fail(
-                  seed,
-                  `P-SPANS failed on ${path} (offset ${span.start}): strip span kept without C006/C008/C009/C011`
-               )
+               return `P-SPANS failed on ${path} (offset ${span.start}): strip span kept without C006/C008/C011`
             }
             continue
          }
-         fail(
-            seed,
-            `P-SPANS failed on ${path} (offset ${span.start}): strip span had unexpected replacement '${actual}'`
-         )
+         return `P-SPANS failed on ${path} (offset ${span.start}): strip span had unexpected replacement '${actual}'`
       } else if (span.kind === 'root-version') {
          const hasC010 = fileFindings.some((f) => f.code === 'C010')
          if (hasC010) {
             if (actual !== orig) {
-               fail(
-                  seed,
-                  `P-SPANS failed on ${path} (offset ${span.start}): root-version changed despite C010`
-               )
+               return `P-SPANS failed on ${path} (offset ${span.start}): root-version changed despite C010`
             }
             continue
          }
+         const bom = original.startsWith('\ufeff') ? '\ufeff' : ''
+         const eol = original.includes('\r\n') ? '\r\n' : '\n'
          if (orig !== '') {
             const expected = orig.startsWith("'") ? "'0.3'" : '"0.3"'
             if (actual !== expected) {
-               fail(
-                  seed,
-                  `P-SPANS failed on ${path} (offset ${span.start}): root-version '${actual}' != expected '${expected}'`
-               )
+               return `P-SPANS failed on ${path} (offset ${span.start}): root-version '${actual}' != expected '${expected}'`
             }
-         } else if (span.start > 1) {
-            if (actual !== 'okf_version: "0.3"\n' && actual !== 'okf_version: "0.3"\r\n') {
-               fail(
-                  seed,
-                  `P-SPANS failed on ${path} (offset ${span.start}): inserted root-version line was '${actual}'`
-               )
+         } else if (span.start > bom.length) {
+            const expected = `okf_version: "0.3"${eol}`
+            if (actual !== expected) {
+               return `P-SPANS failed on ${path} (offset ${span.start}): inserted root-version line was '${actual}' != expected '${expected}'`
             }
          } else {
-            const validBlock =
-               (actual.startsWith('---\nokf_version: "0.3"\n') ||
-                  actual.startsWith('---\r\nokf_version: "0.3"\r\n')) &&
-               actual.includes('---')
-            if (!validBlock) {
-               fail(
-                  seed,
-                  `P-SPANS failed on ${path} (offset ${span.start}): inserted root frontmatter block was '${actual}'`
-               )
+            const rest = original.slice(bom.length)
+            const sep = rest === '' || rest.startsWith('\n') || rest.startsWith('\r\n') ? '' : eol
+            const fmLines = ['okf_version: "0.3"']
+            if (context.rootOptions) {
+               for (const key of ['title', 'description', 'license'] as const) {
+                  const value = context.rootOptions[key]
+                  if (value !== undefined && value !== '') {
+                     fmLines.push(`${key}: ${value}`)
+                  }
+               }
+            }
+            const expected = `---${eol}${fmLines.join(eol)}${eol}---${eol}${sep}`
+            if (actual !== expected) {
+               return `P-SPANS failed on ${path} (offset ${span.start}): inserted root frontmatter block was '${actual}' != expected '${expected}'`
             }
          }
       } else if (span.kind === 'hash') {
          if (actual === '') {
             continue
          }
-         if (!hashEnabled) {
-            fail(seed, `P-SPANS failed on ${path} (offset ${span.start}): unexpected hash line when contentHash is false`)
+         if (!context.hashEnabled) {
+            return `P-SPANS failed on ${path} (offset ${span.start}): unexpected hash line when contentHash is false`
          }
          const hashRe = new RegExp(`^${contentHashKey()}: sha256:[0-9a-f]{64}\\r?\\n$`)
          if (!hashRe.test(actual)) {
-            fail(seed, `P-SPANS failed on ${path} (offset ${span.start}): unexpected hash insertion '${actual}'`)
+            return `P-SPANS failed on ${path} (offset ${span.start}): unexpected hash insertion '${actual}'`
          }
       } else if (span.kind === 'parent-bullet') {
          if (actual === orig) {
             continue
          }
          if (actual !== span.expectedBullet) {
-            fail(
-               seed,
-               `P-SPANS failed on ${path} (offset ${span.start}): parent-bullet '${actual}' != expected '${span.expectedBullet}'`
-            )
+            return `P-SPANS failed on ${path} (offset ${span.start}): parent-bullet '${actual}' != expected '${span.expectedBullet}'`
+         }
+         if (span.subIndexFile !== undefined) {
+            const subConverted = context.convertedFiles.get(span.subIndexFile)
+            const subSpans = context.allSpans.get(span.subIndexFile) ?? []
+            const subStripIdx = subSpans.findIndex((s) => s.kind === 'strip')
+            if (subConverted === undefined || subStripIdx < 0) {
+               return `P-SPANS failed on ${path} (offset ${span.start}): parent-bullet changed but ${span.subIndexFile} has no strip span`
+            }
+            const subOriginal = context.originalFiles?.get(span.subIndexFile)
+            if (subOriginal !== undefined) {
+               const subExtracted = extractSpanReplacements(
+                  span.subIndexFile,
+                  subOriginal,
+                  subConverted,
+                  subSpans
+               )
+               if ('error' in subExtracted) {
+                  return `P-SPANS failed on ${path} (offset ${span.start}): sub-index ${span.subIndexFile} failed span extraction (${subExtracted.error})`
+               }
+               if (subExtracted.replacements[subStripIdx] !== '') {
+                  return `P-SPANS failed on ${path} (offset ${span.start}): parent-bullet changed while ${span.subIndexFile} strip span was kept`
+               }
+            } else if (FRONTMATTER_START_RE.test(subConverted)) {
+               return `P-SPANS failed on ${path} (offset ${span.start}): parent-bullet changed while ${span.subIndexFile} strip span was kept`
+            }
          }
       }
    }
+
+   return undefined
 }
 
 async function runOracleSuite(
@@ -877,7 +965,10 @@ async function runOracleSuite(
    hashEnabled: boolean
 ): Promise<void> {
    for (let seed = seedStart; seed <= seedEnd; seed += 1) {
-      const { files, spansByFile, rootOptions } = generateBundle(seed, hashEnabled)
+      const { files, spansByFile, requiredFindingsByFile, rootOptions } = generateBundle(
+         seed,
+         hashEnabled
+      )
       const fs = new MemoryBundleFileSystem(files)
       const plan = await OkfContent.convert(fs, { to: '0.3', root: rootOptions }, ctx)
       const changeMap = new Map(plan.changes.map((c) => [c.path, c]))
@@ -889,12 +980,21 @@ async function runOracleSuite(
          }
       }
 
+      const allSpans = new Map<string, ExpectedSpanInterface[]>(Object.entries(spansByFile))
+      const originalFiles = new Map<string, string>(Object.entries(files))
+      const convertedFiles = new Map<string, string>()
       for (const [path, before] of Object.entries(files)) {
          const change = changeMap.get(path)
          const after = change ? change.after : before
          if (after === null) {
             fail(seed, `unexpected deletion of ${path}`)
          }
+         convertedFiles.set(path, after)
+      }
+
+      for (const [path, before] of Object.entries(files)) {
+         const change = changeMap.get(path)
+         const after = convertedFiles.get(path)!
 
          // P5: file starting with a frontmatter fence rejected by v0.3 parser -> unchanged + C006
          if (path.endsWith('.md') && FRONTMATTER_START_RE.test(before)) {
@@ -921,7 +1021,17 @@ async function runOracleSuite(
          }
 
          // P-SPANS: every file (including root index.md) preserves every byte outside recorded spans
-         checkSpansProperty(seed, path, before, after, spansByFile[path] ?? [], plan, hashEnabled)
+         const violation = checkFile(path, before, spansByFile[path] ?? [], after, plan.findings, {
+            hashEnabled,
+            allSpans,
+            convertedFiles,
+            originalFiles,
+            requiredFindings: requiredFindingsByFile[path],
+            rootOptions,
+         })
+         if (violation !== undefined) {
+            fail(seed, violation)
+         }
       }
 
       // P6: converting the applied result again gives an empty plan
@@ -940,6 +1050,49 @@ async function runOracleSuite(
    }
 }
 
+function isParserRejected(path: string, text: string): boolean {
+   if (!path.endsWith('.md') || !FRONTMATTER_START_RE.test(text)) {
+      return false
+   }
+   try {
+      okfV0_3.parse(text)
+      return false
+   } catch (error) {
+      if (error instanceof OkfFormatError) {
+         return true
+      }
+      throw error
+   }
+}
+
+function findMutationSeed(): number {
+   for (let seed = 1; seed <= 5000; seed += 1) {
+      const bundle = generateBundle(seed, false)
+      const hasUnmovable = Object.values(bundle.requiredFindingsByFile).some((codes) =>
+         codes.includes('C009')
+      )
+      const rootSpans = bundle.spansByFile['index.md'] ?? []
+      const rootText = bundle.files['index.md'] ?? ''
+      const rootBomLen = rootText.startsWith('\ufeff') ? 1 : 0
+      const hasInsertedRootBlock = rootSpans.some(
+         (s) => s.kind === 'root-version' && s.start === s.end && s.start === rootBomLen
+      )
+      const hasStrippableSub = rootSpans.some(
+         (s) => s.kind === 'parent-bullet' && s.subIndexFile !== undefined
+      )
+      if (!hasUnmovable || !hasInsertedRootBlock || !hasStrippableSub) {
+         continue
+      }
+      const hasMalformed = Object.entries(bundle.files).some(([p, text]) =>
+         isParserRejected(p, text)
+      )
+      if (!hasMalformed) {
+         return seed
+      }
+   }
+   throw new Error('Could not find a seed matching all oracle mutation preconditions')
+}
+
 describe('0.2 -> 0.3 preservation oracle (seeds 1..300)', () => {
    it('satisfies P-SPANS, P5, and P6 across 300 randomised bundles', async () => {
       await runOracleSuite(1, 300, CTX, false)
@@ -947,5 +1100,122 @@ describe('0.2 -> 0.3 preservation oracle (seeds 1..300)', () => {
 
    it('satisfies P-SPANS with content hash enabled across seeds 1..30', async () => {
       await runOracleSuite(1, 30, CTX_WITH_HASH, true)
+   })
+})
+
+describe('oracle mutations', () => {
+   it('accepts the real conversion and rejects all three oracle blind-spot mutations', async () => {
+      const seed = findMutationSeed()
+      const bundle = generateBundle(seed, false)
+      const fs = new MemoryBundleFileSystem(bundle.files)
+      const plan = await OkfContent.convert(fs, { to: '0.3', root: bundle.rootOptions }, CTX)
+      const changeMap = new Map(plan.changes.map((c) => [c.path, c]))
+
+      const allSpans = new Map<string, ExpectedSpanInterface[]>(Object.entries(bundle.spansByFile))
+      const originalFiles = new Map<string, string>(Object.entries(bundle.files))
+      const convertedFiles = new Map<string, string>()
+      for (const [path, before] of Object.entries(bundle.files)) {
+         const change = changeMap.get(path)
+         convertedFiles.set(path, change && change.after !== null ? change.after : before)
+      }
+
+      // Real conversion must pass checkFile for every file in the bundle
+      for (const [path, before] of Object.entries(bundle.files)) {
+         const violation = checkFile(
+            path,
+            before,
+            bundle.spansByFile[path] ?? [],
+            convertedFiles.get(path)!,
+            plan.findings,
+            {
+               hashEnabled: false,
+               allSpans,
+               convertedFiles,
+               originalFiles,
+               requiredFindings: bundle.requiredFindingsByFile[path],
+               rootOptions: bundle.rootOptions,
+            }
+         )
+         expect(violation).toBeUndefined()
+      }
+
+      // Mutation 1: sub-index with x-acme-owner stripped of its whole frontmatter
+      const unmovablePath = Object.entries(bundle.requiredFindingsByFile).find(([, codes]) =>
+         codes.includes('C009')
+      )![0]
+      const unmovableOriginal = bundle.files[unmovablePath]
+      const strippedUnmovable = unmovableOriginal.replace(/^\ufeff?---[\s\S]*?---(?:\r?\n)+/, '')
+      expect(strippedUnmovable).not.toBe(unmovableOriginal)
+      const mutation1 = checkFile(
+         unmovablePath,
+         unmovableOriginal,
+         bundle.spansByFile[unmovablePath] ?? [],
+         strippedUnmovable,
+         plan.findings,
+         {
+            hashEnabled: false,
+            allSpans,
+            convertedFiles,
+            originalFiles,
+            requiredFindings: bundle.requiredFindingsByFile[unmovablePath],
+            rootOptions: bundle.rootOptions,
+         }
+      )
+      expect(mutation1).toBeDefined()
+
+      // Mutation 2: sub-index stripped while the parent bullet is left unchanged
+      const rootSpans = bundle.spansByFile['index.md'] ?? []
+      const bulletSpan = rootSpans.find(
+         (s) => s.kind === 'parent-bullet' && s.subIndexFile !== undefined
+      )!
+      const strippablePath = bulletSpan.subIndexFile!
+      const origBullet = bundle.files['index.md'].slice(bulletSpan.start, bulletSpan.end)
+      const realRootConverted = convertedFiles.get('index.md')!
+      const unchangedBulletRoot = realRootConverted.replace(bulletSpan.expectedBullet!, origBullet)
+      expect(unchangedBulletRoot).not.toBe(realRootConverted)
+      const mutatedConvertedFiles = new Map(convertedFiles)
+      mutatedConvertedFiles.set('index.md', unchangedBulletRoot)
+      const mutation2 = checkFile(
+         strippablePath,
+         bundle.files[strippablePath],
+         bundle.spansByFile[strippablePath] ?? [],
+         convertedFiles.get(strippablePath)!,
+         plan.findings,
+         {
+            hashEnabled: false,
+            allSpans,
+            convertedFiles: mutatedConvertedFiles,
+            originalFiles,
+            requiredFindings: bundle.requiredFindingsByFile[strippablePath],
+            rootOptions: bundle.rootOptions,
+         }
+      )
+      expect(mutation2).toBeDefined()
+
+      // Mutation 3: root frontmatter block inserted without its closing fence
+      const rootEol = bundle.files['index.md'].includes('\r\n') ? '\r\n' : '\n'
+      const closingFence = `${rootEol}---${rootEol}`
+      const closingAt = realRootConverted.indexOf(closingFence)
+      expect(closingAt).toBeGreaterThan(0)
+      const rootWithoutClosingFence =
+         realRootConverted.slice(0, closingAt) +
+         rootEol +
+         realRootConverted.slice(closingAt + closingFence.length)
+      const mutation3 = checkFile(
+         'index.md',
+         bundle.files['index.md'],
+         rootSpans,
+         rootWithoutClosingFence,
+         plan.findings,
+         {
+            hashEnabled: false,
+            allSpans,
+            convertedFiles,
+            originalFiles,
+            requiredFindings: bundle.requiredFindingsByFile['index.md'],
+            rootOptions: bundle.rootOptions,
+         }
+      )
+      expect(mutation3).toBeDefined()
    })
 })

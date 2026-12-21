@@ -510,9 +510,22 @@ export class OkfContent extends Okf {
       }
 
       if (ctx.contentHash !== false) {
+         const refusedFiles = new Set(
+            findings
+               .filter(
+                  (finding) =>
+                     finding.file !== undefined &&
+                     (finding.code === 'C006' || finding.code === 'C010' || finding.code === 'C013')
+               )
+               .map((finding) => finding.file!)
+         )
          const hashKey = contentHashKey(ctx.contentHash?.producer)
          for (const [path, text] of files.entries()) {
-            if (text === originals.get(path) || !targetModule.isConceptFile(baseName(path))) {
+            if (
+               refusedFiles.has(path) ||
+               text === originals.get(path) ||
+               !targetModule.isConceptFile(baseName(path))
+            ) {
                continue
             }
             try {

@@ -2136,3 +2136,129 @@ describe('round 7 (TASK-135d)', () => {
       expect(singleAfter).toMatch(new RegExp(`${hashKey}: 'sha256:[0-9a-f]{64}'\\n`))
    })
 })
+
+describe('round 8 (TASK-135f)', () => {
+   it('reports C010 once and leaves index.md absent from plan.changes when root frontmatter is refused even with body links', async () => {
+      const files: Record<string, string> = {
+         'index.md': [
+            '---',
+            'okf_version: "0.2"',
+            'title: &a Acme',
+            'description: Desc.',
+            'license: CC-BY-4.0',
+            '---',
+            '',
+            '# Contents',
+            '',
+            'See [x](tables/a.md).',
+            '',
+         ].join('\n'),
+         'tables/a.md': [
+            '---',
+            'type: Table',
+            'title: A',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Table A.',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'New Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      const c010 = plan.findings.filter((f) => f.code === 'C010' && f.file === 'index.md')
+      expect(c010.length).toBe(1)
+      expect(c010[0].level).toBe('error')
+      expect(c010[0].key).toBe('title')
+      expect(plan.changes.find((c) => c.path === 'index.md')).toBeUndefined()
+   })
+
+   it('reports C013 once and leaves concept absent from plan.changes even with a rewritable body link', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'references/orders.sql': 'SELECT 1;\n',
+         'tables/a.md': [
+            '---',
+            'type: Table',
+            'title: A',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Table A.',
+            '',
+         ].join('\n'),
+         'guides/refused.md': [
+            '---',
+            'type: Guide',
+            'title: Refused Guide',
+            'resource: &r "references/orders.sql"',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'See [x](tables/a.md).',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+         CTX_WITH_HASH
+      )
+
+      const c013 = plan.findings.filter((f) => f.code === 'C013' && f.file === 'guides/refused.md')
+      expect(c013.length).toBe(1)
+      expect(c013[0].level).toBe('warning')
+      expect(c013[0].key).toBe('resource')
+      expect(plan.findings.filter((f) => f.code === 'C010' && f.file === 'guides/refused.md')).toEqual([])
+      expect(plan.changes.find((c) => c.path === 'guides/refused.md')).toBeUndefined()
+   })
+
+   it('leaves a sub-index with title unchanged and reports C008 when the root index is refused with C010', async () => {
+      const files: Record<string, string> = {
+         'index.md': [
+            '---',
+            'okf_version: "0.2"',
+            'title: &a Acme',
+            'description: Desc.',
+            'license: CC-BY-4.0',
+            '---',
+            '',
+            '# Contents',
+            '',
+            '* [tables](tables/)',
+            '',
+         ].join('\n'),
+         'tables/index.md': [
+            '---',
+            'title: Tables',
+            'description: All tables.',
+            '---',
+            '',
+            '# Tables',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'New Acme', description: 'Desc.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      const c010 = plan.findings.filter((f) => f.code === 'C010' && f.file === 'index.md')
+      expect(c010.length).toBe(1)
+      expect(plan.changes.find((c) => c.path === 'index.md')).toBeUndefined()
+
+      const c008 = plan.findings.filter((f) => f.code === 'C008' && f.file === 'tables/index.md')
+      expect(c008.length).toBe(1)
+      expect(c008[0].level).toBe('warning')
+      expect(plan.findings.filter((f) => f.code === 'C003' && f.file === 'tables/index.md')).toEqual([])
+      expect(plan.changes.find((c) => c.path === 'tables/index.md')).toBeUndefined()
+   })
+})

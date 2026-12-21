@@ -39,10 +39,12 @@ const MALFORMED_FRONTMATTER_MESSAGE =
    'frontmatter cannot be parsed: file left unchanged, fix it and convert again'
 const UNSAFE_PARENT_ENTRY_MESSAGE =
    'the parent index entry has content the converter would overwrite; move the title and description by hand'
+const REFUSED_PARENT_INDEX_MESSAGE =
+   'the parent index was left unchanged; move the title and description by hand'
 const DUPLICATE_PARENT_ENTRY_MESSAGE =
    'several parent index entries point to this directory; merge them by hand'
 
-type ParentIndexUpdateResultType = 'ok' | 'malformed' | 'unsafe' | 'duplicate'
+type ParentIndexUpdateResultType = 'ok' | 'refused' | 'unsafe' | 'duplicate'
 type SingleLineScalarStyleType = 'PLAIN' | 'QUOTE_SINGLE' | 'QUOTE_DOUBLE'
 type LocateScalarResultType =
    | { ok: true; scalar: LocatedScalarInterface }
@@ -813,11 +815,11 @@ function rewriteBodyLinks(
 function rewritePaths(
    files: Map<string, string>,
    dirs: Set<string>,
-   malformed: Set<string>,
+   refused: Set<string>,
    findings: OkfFindingInterface[]
 ): void {
    for (const file of [...files.keys()].sort()) {
-      if (!file.endsWith('.md') || malformed.has(file)) {
+      if (!file.endsWith('.md') || refused.has(file)) {
          continue
       }
       const text = files.get(file)!
@@ -932,11 +934,11 @@ function rewritePaths(
 
 function checkVerifications(
    files: Map<string, string>,
-   malformed: Set<string>,
+   refused: Set<string>,
    findings: OkfFindingInterface[]
 ): void {
    for (const file of [...files.keys()].sort()) {
-      if (!okfV0_3.isConceptFile(baseName(file)) || malformed.has(file)) {
+      if (!okfV0_3.isConceptFile(baseName(file)) || refused.has(file)) {
          continue
       }
       let document: OkfDocumentInterface
@@ -1003,7 +1005,7 @@ function isSafeParentBullet(
 function updateParentIndexEntry(
    files: Map<string, string>,
    dirs: Set<string>,
-   blockedParents: Set<string>,
+   refused: Set<string>,
    subIndexFile: string,
    title: string | undefined,
    description: string | undefined
@@ -1012,8 +1014,8 @@ function updateParentIndexEntry(
    const parentDir = bundleDirname(dir)
    const dirName = baseName(dir)
    const parentIndex = parentDir === '' ? 'index.md' : `${parentDir}/index.md`
-   if (blockedParents.has(parentIndex)) {
-      return 'malformed'
+   if (refused.has(parentIndex)) {
+      return 'refused'
    }
    const descSuffix = description ? ` - ${normalizeInlineText(description)}` : ''
    const newBullet = `* [${escapeLabel(title ?? dirName)}](${encodePath(dirName)}/)${descSuffix}`
@@ -1086,12 +1088,11 @@ function updateParentIndexEntry(
 function cleanSubdirectoryIndexes(
    files: Map<string, string>,
    dirs: Set<string>,
-   malformed: Set<string>,
-   blockedParents: Set<string>,
+   refused: Set<string>,
    findings: OkfFindingInterface[]
 ): void {
    for (const file of [...files.keys()].sort()) {
-      if (file === 'index.md' || baseName(file) !== 'index.md' || malformed.has(file)) {
+      if (file === 'index.md' || baseName(file) !== 'index.md' || refused.has(file)) {
          continue
       }
       const text = files.get(file)!
@@ -1133,12 +1134,18 @@ function cleanSubdirectoryIndexes(
          const parentResult = updateParentIndexEntry(
             files,
             dirs,
-            blockedParents,
+            refused,
             file,
             title,
             description
          )
-         if (parentResult === 'malformed') {
+         if (parentResult === 'refused') {
+            findings.push({
+               code: 'C008',
+               level: 'warning',
+               file,
+               message: REFUSED_PARENT_INDEX_MESSAGE,
+            })
             continue
          }
          if (parentResult === 'duplicate') {
@@ -1173,11 +1180,11 @@ function cleanSubdirectoryIndexes(
 
 function cleanLogs(
    files: Map<string, string>,
-   malformed: Set<string>,
+   refused: Set<string>,
    findings: OkfFindingInterface[]
 ): void {
    for (const file of [...files.keys()].sort()) {
-      if (baseName(file) !== 'log.md' || malformed.has(file)) {
+      if (baseName(file) !== 'log.md' || refused.has(file)) {
          continue
       }
       const text = files.get(file)!
@@ -1319,28 +1326,101 @@ function spliceRootFrontmatter(
    }
 }
 
-function canUpdateRootIndex(
-   current: string | undefined,
+function collectRefusedFiles(
+   files: Map<string, string>,
+   dirs: Set<string>,
    options: OkfConvertOptionsInterface,
-   malformed: Set<string>
-): boolean {
-   if (malformed.has('index.md')) {
-      return false
+   malformed: Set<string>,
+   findings: OkfFindingInterface[]
+): Set<string> {
+   const refused = new Set<string>(malformed)
+
+   const rootText = files.get('index.md')
+   if (!refused.has('index.md') && rootText !== undefined && FRONTMATTER_START_RE.test(rootText)) {
+      const rootResult = spliceRootFrontmatter(rootText, options)
+      if (!rootResult.ok) {
+         refused.add('index.md')
+         findings.push({
+            code: 'C010',
+            level: 'error',
+            file: 'index.md',
+            key: rootResult.key,
+            message: unupdatableMessage(rootResult.key, 'index.md', rootResult.reason),
+         })
+      }
    }
-   if (current === undefined || !FRONTMATTER_START_RE.test(current)) {
-      return true
+
+   for (const file of [...files.keys()].sort()) {
+      if (!file.endsWith('.md') || refused.has(file) || !okfV0_3.isConceptFile(baseName(file))) {
+         continue
+      }
+      const text = files.get(file)!
+      let document: OkfDocumentInterface | undefined
+      try {
+         document = okfV0_3.parse(text)
+      } catch (error) {
+         if (!(error instanceof OkfFormatError)) {
+            throw error
+         }
+      }
+      if (!document) {
+         continue
+      }
+      const dir = bundleDirname(file)
+      const parts = splitExactFrontmatter(text)
+      let currentBlock = parts ? parts.block : ''
+      let unrewritable = false
+
+      for (const [field, value] of pathFieldValues(document)) {
+         const resolution = rewritePathValue(files, dirs, dir, value)
+         if (resolution.status !== 'ok' || !resolution.changed) {
+            continue
+         }
+         const located = parts ? locatePathFieldScalar(currentBlock, field, value) : undefined
+         if (!located) {
+            findings.push({
+               code: 'C013',
+               level: 'warning',
+               file,
+               key: field,
+               message: `path field ${field} could not be rewritten in place; fix it by hand`,
+            })
+            unrewritable = true
+            continue
+         }
+         const replacement = formatScalarValue(resolution.value, located.style)
+         const nextBlock =
+            currentBlock.slice(0, located.start) + replacement + currentBlock.slice(located.end)
+         if (!verifyPathFieldSplice(currentBlock, nextBlock, field, resolution.value)) {
+            findings.push({
+               code: 'C013',
+               level: 'warning',
+               file,
+               key: field,
+               message: `path field ${field} could not be rewritten in place; fix it by hand`,
+            })
+            unrewritable = true
+            continue
+         }
+         currentBlock = nextBlock
+      }
+
+      if (unrewritable) {
+         refused.add(file)
+      }
    }
-   return spliceRootFrontmatter(current, options).ok
+
+   return refused
 }
 
 function updateRootIndex(
    files: Map<string, string>,
    dirs: Set<string>,
    options: OkfConvertOptionsInterface,
-   malformed: Set<string>,
+   refused: Set<string>,
    findings: OkfFindingInterface[]
 ): void {
-   if (malformed.has('index.md')) {
+   if (refused.has('index.md')) {
       return
    }
    const current = files.get('index.md')
@@ -1419,15 +1499,12 @@ export const v0_2ToV0_3: OkfConversionInterface = {
       const findings: OkfFindingInterface[] = []
       const dirs = buildDirectorySet(files)
       const malformed = collectMalformedFrontmatter(files, findings)
-      const blockedParents = new Set(malformed)
-      if (!malformed.has('index.md') && !canUpdateRootIndex(files.get('index.md'), options, malformed)) {
-         blockedParents.add('index.md')
-      }
-      rewritePaths(files, dirs, malformed, findings)
-      checkVerifications(files, malformed, findings)
-      cleanSubdirectoryIndexes(files, dirs, malformed, blockedParents, findings)
-      cleanLogs(files, malformed, findings)
-      updateRootIndex(files, dirs, options, malformed, findings)
+      const refused = collectRefusedFiles(files, dirs, options, malformed, findings)
+      rewritePaths(files, dirs, refused, findings)
+      checkVerifications(files, refused, findings)
+      cleanSubdirectoryIndexes(files, dirs, refused, findings)
+      cleanLogs(files, refused, findings)
+      updateRootIndex(files, dirs, options, refused, findings)
       return findings
    },
 }

@@ -904,12 +904,6 @@ function checkFile(
    findings: OkfFindingInterface[],
    context: CheckFileContextInterface
 ): string | undefined {
-   const extracted = extractSpanReplacements(path, original, converted, spans)
-   if ('error' in extracted) {
-      return extracted.error
-   }
-   const { replacements } = extracted
-   const dir = bundleDirname(path)
    const fileFindings = findings.filter((f) => f.file === path)
 
    if (context.requiredFindings) {
@@ -919,6 +913,24 @@ function checkFile(
          }
       }
    }
+
+   const refusal = fileFindings.find(
+      (f) => f.code === 'C006' || f.code === 'C010' || f.code === 'C013'
+   )
+   if (refusal !== undefined) {
+      if (converted !== original) {
+         const offset = firstDiffOffset(original, converted)
+         return `P-SPANS failed on ${path} (first diff at offset ${offset}): file refused with ${refusal.code} must be unchanged byte for byte`
+      }
+      return undefined
+   }
+
+   const extracted = extractSpanReplacements(path, original, converted, spans)
+   if ('error' in extracted) {
+      return extracted.error
+   }
+   const { replacements } = extracted
+   const dir = bundleDirname(path)
 
    for (let i = 0; i < spans.length; i += 1) {
       const span = spans[i]
@@ -1390,5 +1402,73 @@ describe('oracle mutations', () => {
          }
       )
       expect(mutation3).toBeDefined()
+   })
+
+   it('rejects a C010 refused root whose body link was rewritten to /...', async () => {
+      const rootBuilder = new SpanBuilder()
+      rootBuilder.append(
+         '---\nokf_version: "0.2"\ntitle: &a Acme\ndescription: Desc.\nlicense: CC-BY-4.0\n---\n\n# Contents\n\nSee [a]('
+      )
+      rootBuilder.addSpan('tables/a.md', 'target', { intended: 'tables/a.md' })
+      rootBuilder.append(').\n')
+      const root = rootBuilder.build()
+
+      const files: Record<string, string> = {
+         'index.md': root.text,
+         'tables/a.md': [
+            '---',
+            'type: Table',
+            'title: A',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Table A.',
+            '',
+         ].join('\n'),
+      }
+      const rootOptions = { title: 'New Acme', description: 'Desc.', license: 'CC-BY-4.0' }
+      const plan = await OkfContent.convert(
+         new MemoryBundleFileSystem(files),
+         { to: '0.3', root: rootOptions },
+         CTX
+      )
+
+      expect(plan.findings.some((f) => f.code === 'C010' && f.file === 'index.md')).toBe(true)
+      expect(plan.changes.find((c) => c.path === 'index.md')).toBeUndefined()
+
+      const allSpans = new Map<string, ExpectedSpanInterface[]>([['index.md', root.spans]])
+      const originalFiles = new Map<string, string>(Object.entries(files))
+      const convertedFiles = new Map<string, string>(Object.entries(files))
+
+      const realViolation = checkFile('index.md', root.text, root.spans, root.text, plan.findings, {
+         hashEnabled: false,
+         allSpans,
+         convertedFiles,
+         originalFiles,
+         requiredFindings: ['C010'],
+         rootOptions,
+      })
+      expect(realViolation).toBeUndefined()
+
+      const mutatedRoot = root.text.replace('[a](tables/a.md)', '[a](/tables/a.md)')
+      expect(mutatedRoot).not.toBe(root.text)
+      const mutatedConvertedFiles = new Map(convertedFiles)
+      mutatedConvertedFiles.set('index.md', mutatedRoot)
+      const mutationViolation = checkFile(
+         'index.md',
+         root.text,
+         root.spans,
+         mutatedRoot,
+         plan.findings,
+         {
+            hashEnabled: false,
+            allSpans,
+            convertedFiles: mutatedConvertedFiles,
+            originalFiles,
+            requiredFindings: ['C010'],
+            rootOptions,
+         }
+      )
+      expect(mutationViolation).toBeDefined()
    })
 })

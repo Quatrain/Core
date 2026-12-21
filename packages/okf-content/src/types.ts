@@ -31,6 +31,8 @@ export interface OkfFindingInterface {
    key?: string
    /** 1-based line in the file, when known. */
    line?: number
+   /** Bundle path of the file, for bundle-level results (`''` for the bundle itself). */
+   file?: string
 }
 
 /** Options of a validation. */
@@ -87,6 +89,48 @@ export interface OkfContentVersionModuleInterface extends OkfVersionModuleInterf
    resolvePath(fromFile: string, value: string): OkfResolvedPathType
    /** Renders an index file; `okfVersion: true` writes this module's version (root index only). */
    renderIndex(sections: OkfIndexSectionInterface[], options?: OkfContentIndexOptionsInterface): string
+   /**
+    * Checks a whole bundle (reserved files, links, path fields, then each concept).
+    * Without it, each concept is checked with `validate`.
+    */
+   validateBundle?(
+      bundle: OkfBundleViewInterface,
+      profile?: OkfProfileInterface,
+      options?: OkfValidateOptionsInterface
+   ): Promise<OkfFindingInterface[]>
+}
+
+/** One file written or removed by a plan. */
+export interface OkfFileChangeInterface {
+   /** Bundle path. */
+   path: string
+   /** Content the plan was computed from; `null` when the file did not exist. */
+   before: string | null
+   /** New content; `null` removes the file. */
+   after: string | null
+}
+
+/** Result of a content operation: nothing is written until the plan is applied. */
+export interface OkfPlanInterface {
+   changes: OkfFileChangeInterface[]
+   findings: OkfFindingInterface[]
+}
+
+/** Who acts, and when (never read from the environment by the operations). */
+export interface OkfActionContextInterface {
+   /** Actor (section 7): `<producer>/<version>` or `<scheme>:<id>`. */
+   by: string
+   now: Date
+}
+
+/** Read access to a bundle, as version modules need it for bundle-level checks. */
+export interface OkfBundleViewInterface {
+   readonly fs: import('@quatrain/okf').BundleFileSystemInterface
+   /** Files of the bundle, sorted, dot-paths excluded. */
+   readonly files: string[]
+   readonly version: string
+   /** Whether the root index declares `okf_version`. */
+   readonly declared: boolean
 }
 
 /** Version of a bundle, and whether its root index declares it. */

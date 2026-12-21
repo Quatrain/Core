@@ -31,7 +31,8 @@ function show(value: unknown): string {
    return typeof value === 'string' ? `'${value}'` : JSON.stringify(value)
 }
 
-function* proseLines(body: string): Generator<[number, string]> {
+/** Body lines outside fenced and indented code, inline code removed. */
+export function* proseLines(body: string): Generator<[number, string]> {
    let fence: string | undefined
    const lines = body.split(/\r?\n/)
    for (let offset = 0; offset < lines.length; offset += 1) {

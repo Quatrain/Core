@@ -10,6 +10,7 @@ import { bundleDirname, resolveBundleValue } from '../../common/paths'
 import { parseV0_3, serializeV0_3 } from './document'
 import { trustTierV0_3 } from './rules'
 import { validateV0_3 } from './validate'
+import { validateBundleV0_3 } from './bundle'
 
 export { OkfFrontmatterError } from './document'
 export { parseTimestamp } from './rules'
@@ -27,6 +28,7 @@ const v0_3: OkfContentVersionModuleInterface = {
    parse: parseV0_3,
    serialize: serializeV0_3,
    validate: validateV0_3,
+   validateBundle: validateBundleV0_3,
    trustTier: (frontmatter) => trustTierV0_3(frontmatter),
    resolvePath: (fromFile, value) => resolveBundleValue(bundleDirname(fromFile), value),
    renderIndex: (sections, options = {}) => {

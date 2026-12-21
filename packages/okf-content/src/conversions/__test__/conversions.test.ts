@@ -1279,3 +1279,175 @@ describe('round 4', () => {
       expect(await targetFs.read('tables/orders.md')).toBe(files['tables/orders.md'])
    })
 })
+
+describe('round 5 (TASK-134)', () => {
+   it('preserves links inside CommonMark inline code spans of any length and rewrites after unclosed runs', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'tables/x.md': [
+            '---',
+            'type: Table',
+            'title: X',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'X.',
+            '',
+         ].join('\n'),
+         'guides/code-spans.md': [
+            '---',
+            'type: Guide',
+            'title: Code Spans',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Double: ``[a](tables/x.md)`` stays literal.',
+            'Triple inline: ```[a](tables/x.md)``` stays literal.',
+            '```[a](tables/x.md)```',
+            'Nested: `outer ``[a](tables/x.md)`` end` stays literal.',
+            'Unclosed: ``literal [b](tables/x.md) is rewritten.',
+            'Real link after triple-backtick line: [c](tables/x.md).',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Acme docs.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      const targetFs = new MemoryBundleFileSystem(files)
+      await OkfContent.applyPlan(targetFs, plan)
+
+      const after = await targetFs.read('guides/code-spans.md')
+      expect(after).toContain('Double: ``[a](tables/x.md)`` stays literal.')
+      expect(after).toContain('Triple inline: ```[a](tables/x.md)``` stays literal.')
+      expect(after).toContain('\n```[a](tables/x.md)```\n')
+      expect(after).toContain('Nested: `outer ``[a](tables/x.md)`` end` stays literal.')
+      expect(after).toContain('Unclosed: ``literal [b](/tables/x.md) is rewritten.')
+      expect(after).toContain('Real link after triple-backtick line: [c](/tables/x.md).')
+   })
+
+   it('reports C011 and leaves both files unchanged when duplicate parent bullets point to a sub-directory', async () => {
+      const files: Record<string, string> = {
+         'index.md': [
+            '---',
+            'okf_version: "0.2"',
+            'title: Acme',
+            'description: Acme docs.',
+            'license: CC-BY-4.0',
+            '---',
+            '',
+            '# Contents',
+            '',
+            '* [tables](tables/)',
+            '* [Tables](tables/index.md)',
+            '',
+         ].join('\n'),
+         'tables/index.md': [
+            '---',
+            'title: Tables',
+            'description: All tables.',
+            '---',
+            '',
+            '# Tables',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(fs, { to: '0.3' }, CTX)
+
+      expect(plan.changes.find((c) => c.path === 'tables/index.md')).toBeUndefined()
+      expect(plan.findings.filter((f) => f.code === 'C003')).toEqual([])
+      expect(plan.findings.filter((f) => f.code === 'C008')).toEqual([])
+
+      const c011 = plan.findings.filter((f) => f.code === 'C011')
+      expect(c011.length).toBe(1)
+      expect(c011[0].level).toBe('warning')
+      expect(c011[0].file).toBe('tables/index.md')
+      expect(c011[0].message).toBe(
+         'several parent index entries point to this directory; merge them by hand'
+      )
+
+      const targetFs = new MemoryBundleFileSystem(files)
+      await OkfContent.applyPlan(targetFs, plan)
+      expect(await targetFs.read('tables/index.md')).toBe(files['tables/index.md'])
+      const rootAfter = await targetFs.read('index.md')
+      expect(rootAfter).toContain('* [tables](tables/)\n* [Tables](tables/index.md)\n')
+   })
+
+   it('preserves all frontmatter keys when rewriting a path field in a top-level flow mapping', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'references/orders.sql': 'SELECT 1;\n',
+         'tables/orders.md': [
+            '---',
+            '{ type: Table, title: "Orders", x-acme-rank: 7, resource: "references/orders.sql" }',
+            '---',
+            '',
+            'Orders body.',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Acme docs.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      const targetFs = new MemoryBundleFileSystem(files)
+      await OkfContent.applyPlan(targetFs, plan)
+
+      const ordersAfter = await targetFs.read('tables/orders.md')
+      const parsed = okfV0_3.parse(ordersAfter)
+      expect(parsed.frontmatter.type).toBe('Table')
+      expect(parsed.frontmatter.title).toBe('Orders')
+      expect((parsed.frontmatter as Record<string, unknown>)['x-acme-rank']).toBe(7)
+      expect(parsed.frontmatter.resource).toBe('/references/orders.sql')
+      expect(parsed.body).toBe('\nOrders body.\n')
+   })
+
+   it('preserves null frontmatter keys when rewriting body links in a concept', async () => {
+      const files: Record<string, string> = {
+         'index.md': '# Contents\n',
+         'tables/doc.md': [
+            '---',
+            'type: Doc',
+            'title: Doc',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'Doc.',
+            '',
+         ].join('\n'),
+         'guides/a.md': [
+            '---',
+            'type: Guide',
+            'title: Guide A',
+            'x-acme-empty: null',
+            'generated: { by: agent/model-1, at: "2026-06-20T10:00:00Z" }',
+            '---',
+            '',
+            'See [doc](tables/doc.md).',
+            '',
+         ].join('\n'),
+      }
+      const fs = new MemoryBundleFileSystem(files)
+      const plan = await OkfContent.convert(
+         fs,
+         { to: '0.3', root: { title: 'Acme', description: 'Acme docs.', license: 'CC-BY-4.0' } },
+         CTX
+      )
+
+      const targetFs = new MemoryBundleFileSystem(files)
+      await OkfContent.applyPlan(targetFs, plan)
+
+      const guideAfter = await targetFs.read('guides/a.md')
+      const parsed = okfV0_3.parse(guideAfter)
+      expect('x-acme-empty' in (parsed.frontmatter as Record<string, unknown>)).toBe(true)
+      expect((parsed.frontmatter as Record<string, unknown>)['x-acme-empty']).toBeNull()
+      expect(parsed.body).toContain('[doc](/tables/doc.md)')
+   })
+})

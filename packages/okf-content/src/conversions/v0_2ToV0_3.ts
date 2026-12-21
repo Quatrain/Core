@@ -5,7 +5,7 @@
  */
 
 import { OkfDocumentInterface, OkfFormatError } from '@quatrain/okf'
-import { stringify } from 'yaml'
+import { isMap, parseDocument, stringify } from 'yaml'
 import { baseName } from '../bundle/OkfBundle'
 import { bundleDirname, resolveBundleValue } from '../common/paths'
 import { isBlank, isMapping } from '../common/values'
@@ -19,20 +19,24 @@ import {
 import { okfV0_3 } from '../versions/v0_3'
 import { bodyLineOf } from '../versions/v0_3/document'
 import { trustTierV0_3, verificationEvents } from '../versions/v0_3/rules'
-import { proseLines } from '../versions/v0_3/validate'
 
 const FRONTMATTER_START_RE = /^\ufeff?---[ \t]*\r?\n/
 const FRONTMATTER_END_RE = /^---[ \t]*\r?$/
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
-const INLINE_CODE_RE = /`[^`]*`/g
-const LINK_PARTS_RE = /(!?\[[^\]]*\]\(\s*<?)([^)\s>]+)(>?(?:\s+"[^"]*")?\s*\))/g
-const REF_DEF_RE = /^( {0,3}\[(?!\^)[^\]]+\]:\s*<?)([^>\s]+)(>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\r?)$/
+const LINK_PARTS_RE = /(!?\[[^\]]*\]\(\s*<?)([^)\s>]+)(>?(?:\s+(?:"[^"]*"|'[^']*'))?\s*\))/g
+const REF_DEF_RE =
+   /^(\ufeff? {0,3}\[(?!\^)[^\]]+\]:\s*<?)([^>\s]+)(>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\r?)$/
 const BULLET_RE = /^(\s*[*-]\s+)\[((?:\\.|[^\]\\])*)\]\(([^)\s]+)\)(.*)$/
 const UNSAFE_TRAILING_RE = /[[\]()`]/
 const MALFORMED_FRONTMATTER_MESSAGE =
    'frontmatter cannot be parsed: file left unchanged, fix it and convert again'
 const UNSAFE_PARENT_ENTRY_MESSAGE =
    'the parent index entry has content the converter would overwrite; move the title and description by hand'
+const DUPLICATE_PARENT_ENTRY_MESSAGE =
+   'several parent index entries point to this directory; merge them by hand'
+
+type ParentIndexUpdateResultType = 'ok' | 'malformed' | 'unsafe' | 'duplicate'
 
 type PathRewriteResultType =
    | { status: 'ok'; value: string; changed: boolean }
@@ -184,25 +188,173 @@ function setPathField(meta: Record<string, unknown>, field: string, value: strin
    }
 }
 
-function rewriteLineLinks(line: string, rewrite: (target: string) => string): string {
-   let result = ''
-   let last = 0
-   for (const match of line.matchAll(INLINE_CODE_RE)) {
-      const start = match.index!
-      result += line
-         .slice(last, start)
-         .replace(LINK_PARTS_RE, (_full, prefix: string, target: string, suffix: string) => {
-            return `${prefix}${rewrite(target)}${suffix}`
-         })
-      result += match[0]
-      last = start + match[0].length
+/**
+ * Yields 0-based line offsets of prose lines outside CommonMark fenced and indented code blocks.
+ *
+ * @param body - Markdown body text.
+ * @returns Generator of 0-based line offsets.
+ */
+function* proseLineOffsets(body: string): Generator<number> {
+   let fenceChar: string | undefined
+   let fenceLen = 0
+   const lines = body.split('\n')
+   for (let offset = 0; offset < lines.length; offset += 1) {
+      const raw =
+         offset === 0 && lines[offset].startsWith('\ufeff') ? lines[offset].slice(1) : lines[offset]
+      const line = raw.replace(/\r$/, '')
+      if (fenceChar !== undefined) {
+         const trimmed = line.replace(/^ {0,3}/, '')
+         let count = 0
+         while (count < trimmed.length && trimmed[count] === fenceChar) {
+            count += 1
+         }
+         if (count >= fenceLen && /^[ \t]*$/.test(trimmed.slice(count))) {
+            fenceChar = undefined
+            fenceLen = 0
+         }
+         continue
+      }
+      const match = FENCE_OPEN_RE.exec(line)
+      if (match) {
+         const marker = match[1]
+         const rest = match[2]
+         if (marker[0] === '~' || !rest.includes('`')) {
+            fenceChar = marker[0]
+            fenceLen = marker.length
+            continue
+         }
+      }
+      if (line.startsWith('    ') || line.startsWith('\t')) {
+         continue
+      }
+      yield offset
    }
-   result += line
-      .slice(last)
-      .replace(LINK_PARTS_RE, (_full, prefix: string, target: string, suffix: string) => {
-         return `${prefix}${rewrite(target)}${suffix}`
-      })
-   return result
+}
+
+/**
+ * Splits a prose line into alternating literal prose and CommonMark inline code spans.
+ * An opening run of N backticks closes at the next run of exactly N backticks; an unclosed
+ * run stays literal prose.
+ *
+ * @param line - Single line of markdown prose.
+ * @returns Ordered segments tagged as code or prose.
+ */
+function splitInlineCode(line: string): { text: string; code: boolean }[] {
+   const segments: { text: string; code: boolean }[] = []
+   let proseStart = 0
+   let cursor = 0
+
+   while (cursor < line.length) {
+      if (line[cursor] !== '`') {
+         cursor += 1
+         continue
+      }
+      const runStart = cursor
+      while (cursor < line.length && line[cursor] === '`') {
+         cursor += 1
+      }
+      const runLen = cursor - runStart
+
+      let search = cursor
+      let closeEnd = -1
+      while (search < line.length) {
+         if (line[search] !== '`') {
+            search += 1
+            continue
+         }
+         const closeStart = search
+         while (search < line.length && line[search] === '`') {
+            search += 1
+         }
+         if (search - closeStart === runLen) {
+            closeEnd = search
+            break
+         }
+      }
+
+      if (closeEnd !== -1) {
+         if (runStart > proseStart) {
+            segments.push({ text: line.slice(proseStart, runStart), code: false })
+         }
+         segments.push({ text: line.slice(runStart, closeEnd), code: true })
+         cursor = closeEnd
+         proseStart = closeEnd
+      }
+   }
+
+   if (proseStart < line.length) {
+      segments.push({ text: line.slice(proseStart), code: false })
+   }
+   return segments
+}
+
+function rewriteLineLinks(line: string, rewrite: (target: string) => string): string {
+   return splitInlineCode(line)
+      .map((segment) =>
+         segment.code
+            ? segment.text
+            : segment.text.replace(
+                 LINK_PARTS_RE,
+                 (_full, prefix: string, target: string, suffix: string) => {
+                    return `${prefix}${rewrite(target)}${suffix}`
+                 }
+              )
+      )
+      .join('')
+}
+
+/**
+ * Checks whether a frontmatter header block uses a top-level YAML flow mapping.
+ *
+ * @param head - Raw frontmatter header including opening and closing fences.
+ * @returns True when the top-level YAML node is a flow mapping.
+ */
+function isFlowFrontmatter(head: string): boolean {
+   const firstNewline = head.indexOf('\n')
+   if (firstNewline < 0) {
+      return false
+   }
+   const withoutOpen = head.slice(firstNewline + 1)
+   const lines = withoutOpen.split('\n')
+   const closingIndex = lines.findIndex((line) => FRONTMATTER_END_RE.test(line))
+   if (closingIndex < 0) {
+      return false
+   }
+   const yamlBody = lines.slice(0, closingIndex).join('\n')
+   const parsed = parseDocument(yamlBody, { version: '1.2', schema: 'core', prettyErrors: false })
+   return isMap(parsed.contents) && Boolean(parsed.contents.flow)
+}
+
+/**
+ * Serializes a changed concept while preserving unchanged frontmatter bytes, BOM, EOL,
+ * top-level flow mappings, and null keys.
+ *
+ * @param originalText - Original concept file text.
+ * @param document - Parsed concept document with updated frontmatter.
+ * @param nextBody - Updated markdown body.
+ * @param frontmatterChanged - Whether any frontmatter path field changed.
+ * @returns Serialized concept file text.
+ */
+function serializeConceptChange(
+   originalText: string,
+   document: OkfDocumentInterface,
+   nextBody: string,
+   frontmatterChanged: boolean
+): string {
+   const head = originalText.slice(0, originalText.length - document.body.length)
+   if (!frontmatterChanged) {
+      return head + nextBody
+   }
+   const meta = document.frontmatter as Record<string, unknown>
+   const hasNull = Object.values(meta).some((value) => value === null)
+   if (!isFlowFrontmatter(head) && !hasNull) {
+      document.body = nextBody
+      return okfV0_3.serialize(document)
+   }
+   const bom = originalText.startsWith('\ufeff') ? '\ufeff' : ''
+   const eol = head.includes('\r\n') ? '\r\n' : '\n'
+   const yamlBlock = stringify(meta, { lineWidth: 0 }).replace(/\n/g, eol)
+   return `${bom}---${eol}${yamlBlock}---${eol}${nextBody}`
 }
 
 function rewriteBodyLinks(
@@ -240,7 +392,7 @@ function rewriteBodyLinks(
       }
       return resolution.value
    }
-   for (const [offset] of proseLines(body)) {
+   for (const offset of proseLineOffsets(body)) {
       const original = lines[offset]
       const line = bodyLine + offset
       const refMatch = REF_DEF_RE.exec(original)
@@ -306,8 +458,10 @@ function rewritePaths(
             const bodyLine = bodyLineOf(document) ?? 1
             const bodyResult = rewriteBodyLinks(document.body, bodyLine, file, dir, files, dirs, findings)
             if (frontmatterChanged || bodyResult.changed) {
-               document.body = bodyResult.body
-               files.set(file, okfV0_3.serialize(document))
+               files.set(
+                  file,
+                  serializeConceptChange(text, document, bodyResult.body, frontmatterChanged)
+               )
             }
             continue
          }
@@ -399,13 +553,13 @@ function updateParentIndexEntry(
    subIndexFile: string,
    title: string | undefined,
    description: string | undefined
-): boolean {
+): ParentIndexUpdateResultType {
    const dir = bundleDirname(subIndexFile)
    const parentDir = bundleDirname(dir)
    const dirName = baseName(dir)
    const parentIndex = parentDir === '' ? 'index.md' : `${parentDir}/index.md`
    if (malformed.has(parentIndex)) {
-      return false
+      return 'malformed'
    }
    const descSuffix = description ? ` - ${normalizeInlineText(description)}` : ''
    const newBullet = `* [${escapeLabel(title ?? dirName)}](${encodePath(dirName)}/)${descSuffix}`
@@ -413,15 +567,22 @@ function updateParentIndexEntry(
    if (!files.has(parentIndex)) {
       files.set(parentIndex, `# Contents\n\n${newBullet}\n`)
       addDirectoryPrefixes(dirs, parentIndex)
-      return true
+      return 'ok'
    }
 
    const parentText = files.get(parentIndex)!
    const [parentHead, parentBody] = splitFrontmatter(parentText)
    const lines = parentBody.split('\n')
-   let updated = false
+   const matches: {
+      index: number
+      prefix: string
+      existingLabel: string
+      href: string
+      trailing: string
+      cr: string
+   }[] = []
 
-   for (const [index] of proseLines(parentBody)) {
+   for (const index of proseLineOffsets(parentBody)) {
       const rawLine = lines[index]
       const cr = rawLine.endsWith('\r') ? '\r' : ''
       const line = cr ? rawLine.slice(0, -1) : rawLine
@@ -432,15 +593,24 @@ function updateParentIndexEntry(
       const [, prefix, existingLabel, href, trailing] = match
       const resolved = resolveBundleValue(parentDir, href)
       if (resolved.kind === 'bundle' && (resolved.path === dir || resolved.path === subIndexFile)) {
-         if (!isSafeParentBullet(existingLabel, trailing, dirName, title, description)) {
-            return false
-         }
-         const label = title ? escapeLabel(title) : existingLabel
-         const afterLink = description ? descSuffix : trailing
-         lines[index] = `${prefix}[${label}](${href})${afterLink}${cr}`
-         updated = true
-         break
+         matches.push({ index, prefix, existingLabel, href, trailing, cr })
       }
+   }
+
+   if (matches.length > 1) {
+      return 'duplicate'
+   }
+
+   let updated = false
+   if (matches.length === 1) {
+      const { index, prefix, existingLabel, href, trailing, cr } = matches[0]
+      if (!isSafeParentBullet(existingLabel, trailing, dirName, title, description)) {
+         return 'unsafe'
+      }
+      const label = title ? escapeLabel(title) : existingLabel
+      const afterLink = description ? descSuffix : trailing
+      lines[index] = `${prefix}[${label}](${href})${afterLink}${cr}`
+      updated = true
    }
 
    let nextBody = lines.join('\n')
@@ -453,7 +623,7 @@ function updateParentIndexEntry(
       }
    }
    files.set(parentIndex, parentHead + nextBody)
-   return true
+   return 'ok'
 }
 
 function cleanSubdirectoryIndexes(
@@ -502,12 +672,20 @@ function cleanSubdirectoryIndexes(
             : undefined
 
       if (title !== undefined || description !== undefined) {
-         const parentDir = bundleDirname(bundleDirname(file))
-         const parentIndex = parentDir === '' ? 'index.md' : `${parentDir}/index.md`
-         if (malformed.has(parentIndex)) {
+         const parentResult = updateParentIndexEntry(files, dirs, malformed, file, title, description)
+         if (parentResult === 'malformed') {
             continue
          }
-         if (!updateParentIndexEntry(files, dirs, malformed, file, title, description)) {
+         if (parentResult === 'duplicate') {
+            findings.push({
+               code: 'C011',
+               level: 'warning',
+               file,
+               message: DUPLICATE_PARENT_ENTRY_MESSAGE,
+            })
+            continue
+         }
+         if (parentResult === 'unsafe') {
             findings.push({
                code: 'C008',
                level: 'warning',

@@ -180,7 +180,7 @@ const plan = await OkfContent.convert(fs, {
    root: { title: 'Acme knowledge', license: 'CC-BY-4.0' },
 }, { by: 'agent/converter-1', now: new Date() })
 for (const finding of plan.findings) {
-   console.log(finding.code, finding.file, finding.message)
+   OkfContent.info(finding.code, finding.file, finding.message)
 }
 await OkfContent.applyPlan(fs, plan)
 ```
@@ -208,6 +208,7 @@ await OkfContent.applyPlan(fs, plan)
 | C008 | warning | parent index entry has content the converter would overwrite: move title and description by hand |
 | C009 | warning | sub-directory `index.md` has metadata the converter cannot move to the parent entry: move it by hand |
 | C010 | error | root `okf_version` could not be updated: set it to `"0.2"` by hand and convert again |
+| C011 | warning | several parent index entries point to this directory; merge them by hand |
 
 ## Licence
 

@@ -2,7 +2,12 @@ import type { Dirent } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { Migration } from './Migration'
-import type { FindingInterface, MigrationInterface } from './types'
+import { sanitizeMessage } from './sanitize'
+import type {
+   FindingInterface,
+   MigrationInterface,
+   MigrationLoaderInterface,
+} from './types'
 
 const MIGRATION_FILE_PATTERN = /^(\d+)_([^.]+)\.(.+)$/
 
@@ -30,7 +35,9 @@ export async function discoverMigrations(
    try {
       entries = await fs.readdir(directory, { withFileTypes: true })
    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
+      const message = sanitizeMessage(
+         err instanceof Error ? err.message : String(err)
+      )
       return {
          migrations: [],
          findings: [
@@ -65,7 +72,34 @@ export async function discoverMigrations(
          continue
       }
 
-      const loader = loaders.find((candidate) => candidate.accepts(entry.name))
+      const expectedVersion = match[1]
+      const expectedName = match[2]
+
+      let loader: MigrationLoaderInterface | undefined
+      let acceptsFailed = false
+      for (const candidate of loaders) {
+         try {
+            if (candidate.accepts(entry.name)) {
+               loader = candidate
+               break
+            }
+         } catch (err) {
+            const message = sanitizeMessage(
+               err instanceof Error ? err.message : String(err)
+            )
+            findings.push({
+               code: 'M012',
+               level: 'error',
+               file: entry.name,
+               message: `Loader failed while checking migration file '${entry.name}': ${message}`,
+            })
+            acceptsFailed = true
+            break
+         }
+      }
+      if (acceptsFailed) {
+         continue
+      }
       if (!loader) {
          findings.push({
             code: 'M007',
@@ -76,19 +110,48 @@ export async function discoverMigrations(
          continue
       }
 
-      const raw = await fs.readFile(path.join(directory, entry.name))
+      let raw: Buffer
+      try {
+         raw = await fs.readFile(path.join(directory, entry.name))
+      } catch (err) {
+         const message = sanitizeMessage(
+            err instanceof Error ? err.message : String(err)
+         )
+         findings.push({
+            code: 'M011',
+            level: 'error',
+            file: entry.name,
+            message: `Cannot read migration file '${entry.name}': ${message}`,
+         })
+         continue
+      }
       const content = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
 
       let migration: MigrationInterface
       try {
          migration = await loader.load(entry.name, content)
       } catch (err) {
-         const message = err instanceof Error ? err.message : String(err)
+         const message = sanitizeMessage(
+            err instanceof Error ? err.message : String(err)
+         )
          findings.push({
             code: 'M012',
             level: 'error',
             file: entry.name,
             message: `Failed to load migration file '${entry.name}': ${message}`,
+         })
+         continue
+      }
+
+      if (
+         migration.version !== expectedVersion ||
+         migration.name !== expectedName
+      ) {
+         findings.push({
+            code: 'M009',
+            level: 'error',
+            file: entry.name,
+            message: `Migration metadata mismatch in '${entry.name}': expected version '${expectedVersion}' and name '${expectedName}', got version '${migration.version}' and name '${migration.name}'`,
          })
          continue
       }

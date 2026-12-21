@@ -1,8 +1,14 @@
 /**
  * Diagnostic finding codes emitted by the migration engine.
  *
- * - `M011`: migrations directory cannot be read
- * - `M012`: a loader failed to load a file
+ * - `M011`: migrations directory or file cannot be read
+ * - `M012`: a loader failed to accept or load a file
+ * - `M013`: an applied migration started but did not complete
+ * - `M014`: a target session could not be opened
+ * - `M015`: releasing a migration lock failed
+ * - `M016`: a pending migration is older than the highest applied version on its target
+ * - `M017`: a pending migration was skipped during dry-run mode
+ * - `M018`: an applied migration row has no recorded checksum
  */
 export type FindingCode =
    | 'M001'
@@ -17,6 +23,12 @@ export type FindingCode =
    | 'M010'
    | 'M011'
    | 'M012'
+   | 'M013'
+   | 'M014'
+   | 'M015'
+   | 'M016'
+   | 'M017'
+   | 'M018'
 
 /**
  * Logger interface exposed to migration execution contexts.
@@ -107,10 +119,12 @@ export interface AppliedMigrationInterface {
    checksum?: string
    /** Optional ISO-8601 timestamp when the migration was recorded. */
    appliedAt?: string
+   /** Optional execution status; missing means `'done'` for rows written by older runners. */
+   status?: 'started' | 'done'
 }
 
 /**
- * Options passed to `MigrationSessionInterface.apply`.
+ * Options passed to `MigrationSessionInterface.applyAndRecord` and `MigrationSessionInterface.dryRun`.
  */
 export interface ApplyOptionsInterface {
    /** Whether the migration is being applied in dry-run mode. */
@@ -120,7 +134,7 @@ export interface ApplyOptionsInterface {
 }
 
 /**
- * Outcome returned by `MigrationSessionInterface.apply`.
+ * Outcome returned by `MigrationSessionInterface.applyAndRecord` and `MigrationSessionInterface.dryRun`.
  */
 export interface ApplyReportInterface {
    /** Execution duration in milliseconds. */
@@ -157,26 +171,32 @@ export interface MigrationSessionInterface {
     */
    applied(): Promise<AppliedMigrationInterface[]>
    /**
-    * Applies a single migration within this session.
+    * Applies a migration and records it.
+    * - transactional migration: the target runs `up()` and writes the tracking record in the SAME
+    *   transaction; if either fails, nothing is applied and nothing is recorded;
+    * - non-transactional migration: the target first records the migration with status 'started',
+    *   runs `up()`, then marks the record 'done'. A failure leaves the 'started' record.
     *
-    * @param migration - Migration to execute.
+    * @param migration - Migration to execute and record.
     * @param options - Application options and context.
     * @returns Application report including duration and recovery details.
     */
-   apply(
+   applyAndRecord(
       migration: MigrationInterface,
       options: ApplyOptionsInterface
    ): Promise<ApplyReportInterface>
    /**
-    * Records a successfully applied migration in the tracking store.
+    * Exercises a migration in dry-run mode without recording it.
+    * Used only for migrations with `supportsDryRun === true`.
     *
-    * @param migration - Applied migration definition.
-    * @param report - Report returned by `apply`.
+    * @param migration - Migration to exercise in dry-run mode.
+    * @param options - Application options and context.
+    * @returns Application report including duration and recovery details.
     */
-   record(
+   dryRun(
       migration: MigrationInterface,
-      report: ApplyReportInterface
-   ): Promise<void>
+      options: ApplyOptionsInterface
+   ): Promise<ApplyReportInterface>
 }
 
 /**

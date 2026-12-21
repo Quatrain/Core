@@ -9,11 +9,16 @@ import type {
    MigrationContextInterface,
    MigrationInterface,
    MigrationLoaderInterface,
+   MigrationSessionInterface,
+   MigrationTargetInterface,
 } from './types'
 
 interface TestMigrationPayload {
    set?: Record<string, unknown>
    fail?: boolean
+   failMessage?: string
+   delayMs?: number
+   incrementKey?: string
    target?: string
    transactional?: boolean
    supportsDryRun?: boolean
@@ -52,11 +57,23 @@ const createTestLoader = (
             }
             const alias = payload.target ?? defaultAlias
             const target = targets.get(alias)
+            if (payload.delayMs && payload.delayMs > 0) {
+               await new Promise((resolve) =>
+                  setTimeout(resolve, payload.delayMs)
+               )
+            }
             if (target && payload.set) {
                Object.assign(target.state, payload.set)
             }
+            if (target && payload.incrementKey) {
+               const prev = target.state[payload.incrementKey]
+               target.state[payload.incrementKey] =
+                  typeof prev === 'number' ? prev + 1 : 1
+            }
             if (payload.fail) {
-               throw new Error(`acme migration ${version} failed`)
+               throw new Error(
+                  payload.failMessage ?? `acme migration ${version} failed`
+               )
             }
          },
       }
@@ -214,7 +231,15 @@ describe('MigrationRunner', () => {
       const report = await runner.run({ directory: tempDir })
 
       expect(report.exitCode).toBe(0)
-      expect(report.findings).toEqual([])
+      expect(report.findings.some((f) => f.code === 'M002')).toBe(false)
+      expect(
+         report.findings.some(
+            (f) =>
+               f.code === 'M018' &&
+               f.level === 'info' &&
+               f.version === '20261216000001'
+         )
+      ).toBe(true)
       expect(report.planned).toEqual([])
       expect(report.applied).toEqual([])
    })
@@ -269,6 +294,19 @@ describe('MigrationRunner', () => {
       expect(primary.records).toEqual([])
       expect(primary.state).toEqual({})
       expect(dryRunCalls).toEqual([{ version: '20261216000002', dryRun: true }])
+      expect(
+         report.findings.some(
+            (f) =>
+               f.code === 'M017' &&
+               f.level === 'info' &&
+               f.version === '20261216000001'
+         )
+      ).toBe(true)
+      expect(
+         report.findings.some(
+            (f) => f.code === 'M017' && f.version === '20261216000002'
+         )
+      ).toBe(false)
    })
 
    it('stops on a failing migration, rolls back transactional state, and unlocks', async () => {
@@ -327,7 +365,7 @@ describe('MigrationRunner', () => {
       expect(primary.unlockCalls).toBe(primary.lockCalls)
    })
 
-   it('reports M010 when applied() fails and unlocks the session', async () => {
+   it('reports M010 with exit 2 when applied() fails and unlocks the session', async () => {
       await fs.writeFile(
          path.join(tempDir, '20261216000001_create_widgets.test'),
          JSON.stringify({ set: { widget: 'v1' }, fail: false })
@@ -337,7 +375,7 @@ describe('MigrationRunner', () => {
       const runner = new MigrationRunner()
       const report = await runner.run({ directory: tempDir })
 
-      expect(report.exitCode).toBe(1)
+      expect(report.exitCode).toBe(2)
       expect(report.applied).toEqual([])
       expect(
          report.findings.some(
@@ -426,5 +464,393 @@ describe('MigrationRunner', () => {
       expect(report.applied).toEqual([])
       expect(primary.records).toEqual([])
       expect(primary.lockCalls).toBe(0)
+   })
+
+   it('rolls back state and records when transactional failRecord throws, then applies once on retry', async () => {
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         JSON.stringify({
+            set: { widget: 'v1' },
+            incrementKey: 'runs',
+            transactional: true,
+         })
+      )
+      primary.failRecord = new Error('simulated record write failure')
+
+      const runner = new MigrationRunner()
+      const failedReport = await runner.run({ directory: tempDir })
+
+      expect(failedReport.exitCode).toBe(1)
+      expect(failedReport.applied).toEqual([])
+      expect(
+         failedReport.findings.some(
+            (f) =>
+               f.code === 'M001' &&
+               f.level === 'error' &&
+               f.version === '20261216000001'
+         )
+      ).toBe(true)
+      expect(primary.state).toEqual({})
+      expect(primary.records).toEqual([])
+      expect(primary.unlockCalls).toBe(primary.lockCalls)
+
+      primary.failRecord = undefined
+      const retryReport = await runner.run({ directory: tempDir })
+
+      expect(retryReport.exitCode).toBe(0)
+      expect(retryReport.applied).toEqual(['20261216000001'])
+      expect(primary.state).toEqual({ widget: 'v1', runs: 1 })
+      expect(primary.records).toHaveLength(1)
+      expect(primary.records[0].version).toBe('20261216000001')
+      expect(primary.records[0].status).toBe('done')
+      expect(primary.unlockCalls).toBe(primary.lockCalls)
+   })
+
+   it('leaves a started record on non-transactional failure and reports M013 on next run', async () => {
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_nontx_widgets.test'),
+         JSON.stringify({
+            set: { partial: true },
+            fail: true,
+            transactional: false,
+         })
+      )
+      await fs.writeFile(
+         path.join(tempDir, '20261216000002_next_widgets.test'),
+         JSON.stringify({ set: { second: true }, transactional: true })
+      )
+
+      const runner = new MigrationRunner()
+      const firstReport = await runner.run({ directory: tempDir })
+
+      expect(firstReport.exitCode).toBe(1)
+      expect(firstReport.applied).toEqual([])
+      expect(
+         firstReport.findings.some(
+            (f) =>
+               f.code === 'M001' &&
+               f.level === 'error' &&
+               f.version === '20261216000001'
+         )
+      ).toBe(true)
+      expect(primary.records).toHaveLength(1)
+      expect(primary.records[0].version).toBe('20261216000001')
+      expect(primary.records[0].status).toBe('started')
+      expect(primary.unlockCalls).toBe(primary.lockCalls)
+
+      const secondReport = await runner.run({ directory: tempDir })
+
+      expect(secondReport.exitCode).toBe(1)
+      expect(secondReport.applied).toEqual([])
+      expect(
+         secondReport.findings.some(
+            (f) =>
+               f.code === 'M013' &&
+               f.level === 'error' &&
+               f.version === '20261216000001'
+         )
+      ).toBe(true)
+      expect(primary.state).toEqual({ partial: true })
+      expect(primary.unlockCalls).toBe(primary.lockCalls)
+   })
+
+   it('reports M014 with exit 2 and closes already-opened sessions when withSession rejects', async () => {
+      Migration.clearTargets()
+      let alphaOpened = 0
+      let alphaClosed = 0
+      const alphaTarget = new MemoryMigrationTarget()
+      const trackedAlpha: MigrationTargetInterface = {
+         backend: alphaTarget.backend,
+         async withSession<T>(
+            fn: (session: MigrationSessionInterface) => Promise<T>
+         ): Promise<T> {
+            alphaOpened += 1
+            try {
+               return await alphaTarget.withSession(fn)
+            } finally {
+               alphaClosed += 1
+            }
+         },
+      }
+      const unavailableBeta: MigrationTargetInterface = {
+         async withSession<T>(): Promise<T> {
+            throw new Error(
+               'dial failed postgres://app:s3cret@db.example.org:5432/acme'
+            )
+         },
+      }
+      Migration.addTarget(trackedAlpha, 'alpha')
+      Migration.addTarget(unavailableBeta, 'beta')
+
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_alpha_widget.test'),
+         JSON.stringify({ set: { a: 1 }, target: 'alpha' })
+      )
+      await fs.writeFile(
+         path.join(tempDir, '20261216000002_beta_widget.test'),
+         JSON.stringify({ set: { b: 2 }, target: 'beta' })
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+
+      expect(report.exitCode).toBe(2)
+      expect(report.applied).toEqual([])
+      expect(alphaOpened).toBe(1)
+      expect(alphaClosed).toBe(1)
+      expect(alphaTarget.unlockCalls).toBe(alphaTarget.lockCalls)
+      const finding = report.findings.find((f) => f.code === 'M014')
+      expect(finding).toBeDefined()
+      expect(finding?.level).toBe('error')
+      expect(finding?.message).toContain('target beta is unavailable')
+      expect(finding?.message).not.toContain('s3cret')
+   })
+
+   it('returns exit 2 with M012 when loader.accepts() throws and M011 when file read fails', async () => {
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         '{}'
+      )
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(): boolean {
+            throw new Error('accepts error')
+         },
+         async load(): Promise<MigrationInterface> {
+            throw new Error('unreachable')
+         },
+      })
+
+      const runner = new MigrationRunner()
+      const acceptsReport = await runner.run({ directory: tempDir })
+
+      expect(acceptsReport.exitCode).toBe(2)
+      expect(acceptsReport.findings[0].code).toBe('M012')
+      expect(acceptsReport.findings[0].file).toBe(
+         '20261216000001_create_widgets.test'
+      )
+      expect(primary.unlockCalls).toBe(primary.lockCalls)
+
+      if (process.getuid?.() === 0) {
+         return
+      }
+
+      const filePath = path.join(tempDir, '20261216000001_create_widgets.test')
+      Migration.clearLoaders()
+      Migration.addLoader(createTestLoader(targets, 'primary'))
+      await fs.chmod(filePath, 0o000)
+
+      try {
+         const readReport = await runner.run({ directory: tempDir })
+         expect(readReport.exitCode).toBe(2)
+         expect(readReport.findings[0].code).toBe('M011')
+         expect(readReport.findings[0].file).toBe(
+            '20261216000001_create_widgets.test'
+         )
+         expect(primary.unlockCalls).toBe(primary.lockCalls)
+      } finally {
+         await fs.chmod(filePath, 0o644)
+      }
+   })
+
+   it('returns exit 2 with M009 when a loader returns a mismatched version', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(
+            _filePath: string,
+            content: Uint8Array
+         ): Promise<MigrationInterface> {
+            return {
+               version: '20261216999999',
+               name: 'create_widgets',
+               kind: 'test',
+               checksum: migrationChecksum(content),
+               transactional: true,
+               async up(): Promise<void> {
+                  return undefined
+               },
+            }
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         '{}'
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+
+      expect(report.exitCode).toBe(2)
+      expect(report.applied).toEqual([])
+      expect(
+         report.findings.some(
+            (f) =>
+               f.code === 'M009' &&
+               f.level === 'error' &&
+               f.file === '20261216000001_create_widgets.test'
+         )
+      ).toBe(true)
+      expect(primary.lockCalls).toBe(0)
+   })
+
+   it('redacts secrets from findings and logs and reports M015 on unlock failure', async () => {
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_secret_failure.test'),
+         JSON.stringify({
+            fail: true,
+            failMessage:
+               'connect failed: postgres://app:s3cret@db.example.org:5432/acme password=s3cret',
+         })
+      )
+      primary.failUnlock = new Error('unlock failed token=s3cret')
+
+      const errorSpy = jest.spyOn(Migration, 'error')
+      const warnSpy = jest.spyOn(Migration, 'warn')
+
+      try {
+         const runner = new MigrationRunner()
+         const report = await runner.run({ directory: tempDir })
+
+         expect(report.exitCode).toBe(1)
+         expect(
+            report.findings.some(
+               (f) => f.code === 'M001' && f.level === 'error'
+            )
+         ).toBe(true)
+         expect(
+            report.findings.some(
+               (f) => f.code === 'M015' && f.level === 'warning'
+            )
+         ).toBe(true)
+
+         for (const finding of report.findings) {
+            expect(finding.message).not.toContain('s3cret')
+         }
+         for (const call of errorSpy.mock.calls) {
+            for (const arg of call) {
+               expect(String(arg)).not.toContain('s3cret')
+            }
+         }
+         for (const call of warnSpy.mock.calls) {
+            for (const arg of call) {
+               expect(String(arg)).not.toContain('s3cret')
+            }
+         }
+      } finally {
+         errorSpy.mockRestore()
+         warnSpy.mockRestore()
+      }
+   })
+
+   it('opens and locks sessions in sorted alias order rather than migration order', async () => {
+      Migration.clearTargets()
+      const events: string[] = []
+      const makeTrackedTarget = (
+         alias: string,
+         inner: MemoryMigrationTarget
+      ): MigrationTargetInterface => ({
+         backend: inner.backend,
+         async withSession<T>(
+            fn: (session: MigrationSessionInterface) => Promise<T>
+         ): Promise<T> {
+            events.push(`open:${alias}`)
+            return inner.withSession(async (session) => {
+               const wrapped: MigrationSessionInterface = {
+                  ...session,
+                  async lock(key: string, timeoutMs: number): Promise<void> {
+                     events.push(`lock:${alias}`)
+                     return session.lock(key, timeoutMs)
+                  },
+               }
+               return fn(wrapped)
+            })
+         },
+      })
+
+      const zetaInner = new MemoryMigrationTarget()
+      const alphaInner = new MemoryMigrationTarget()
+      targets.set('zeta', zetaInner)
+      targets.set('alpha', alphaInner)
+      Migration.addTarget(makeTrackedTarget('zeta', zetaInner), 'zeta')
+      Migration.addTarget(makeTrackedTarget('alpha', alphaInner), 'alpha')
+
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_first_on_zeta.test'),
+         JSON.stringify({ set: { z: 1 }, target: 'zeta' })
+      )
+      await fs.writeFile(
+         path.join(tempDir, '20261216000002_second_on_alpha.test'),
+         JSON.stringify({ set: { a: 1 }, target: 'alpha' })
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+
+      expect(report.exitCode).toBe(0)
+      expect(events).toEqual([
+         'open:alpha',
+         'open:zeta',
+         'lock:alpha',
+         'lock:zeta',
+      ])
+   })
+
+   it('reports M016 warning for out-of-order pending migration and still applies it', async () => {
+      const secondFile = path.join(tempDir, '20261216000002_second_widget.test')
+      const secondContent = JSON.stringify({ set: { second: true } })
+      await fs.writeFile(secondFile, secondContent)
+      primary.records.push({
+         version: '20261216000002',
+         name: 'second_widget',
+         kind: 'test',
+         checksum: migrationChecksum(new TextEncoder().encode(secondContent)),
+         status: 'done',
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_earlier_widget.test'),
+         JSON.stringify({ set: { earlier: true } })
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+
+      expect(report.exitCode).toBe(0)
+      expect(report.applied).toEqual(['20261216000001'])
+      expect(primary.state).toEqual({ earlier: true })
+      expect(
+         report.findings.some(
+            (f) =>
+               f.code === 'M016' &&
+               f.level === 'warning' &&
+               f.version === '20261216000001'
+         )
+      ).toBe(true)
+   })
+
+   it('applies a migration exactly once when two runners share the same MemoryMigrationTarget concurrently', async () => {
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_concurrent_widget.test'),
+         JSON.stringify({ delayMs: 30, incrementKey: 'runs' })
+      )
+
+      const [first, second] = await Promise.all([
+         new MigrationRunner().run({ directory: tempDir, lockTimeoutMs: 500 }),
+         new MigrationRunner().run({ directory: tempDir, lockTimeoutMs: 500 }),
+      ])
+
+      const allApplied = [...first.applied, ...second.applied]
+      expect(allApplied).toEqual(['20261216000001'])
+      expect(primary.state).toEqual({ runs: 1 })
+      expect(primary.records).toHaveLength(1)
+      expect(primary.unlockCalls).toBe(primary.lockCalls)
+
+      const bothSucceeded = first.exitCode === 0 && second.exitCode === 0
+      const oneTimedOut =
+         first.findings.some((f) => f.code === 'M008') ||
+         second.findings.some((f) => f.code === 'M008')
+      expect(bothSucceeded || oneTimedOut).toBe(true)
    })
 })

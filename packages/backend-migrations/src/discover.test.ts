@@ -117,4 +117,124 @@ describe('discoverMigrations', () => {
       expect(duplicate?.message).toContain('20261216000000_create_widgets.test')
       expect(duplicate?.message).toContain('20261216000000_update_widgets.test')
    })
+
+   it('reports M012 with file set when loader.accepts() throws', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(): boolean {
+            throw new Error('accepts boom password=s3cret')
+         },
+         async load(): Promise<MigrationInterface> {
+            throw new Error('unreachable')
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         '{}'
+      )
+
+      const result = await discoverMigrations(tempDir)
+
+      expect(result.migrations).toEqual([])
+      expect(result.findings).toHaveLength(1)
+      expect(result.findings[0].code).toBe('M012')
+      expect(result.findings[0].level).toBe('error')
+      expect(result.findings[0].file).toBe('20261216000001_create_widgets.test')
+      expect(result.findings[0].message).not.toContain('s3cret')
+   })
+
+   it('reports M011 with file set when reading a migration file fails', async () => {
+      if (process.getuid?.() === 0) {
+         return
+      }
+      const filePath = path.join(tempDir, '20261216000001_create_widgets.test')
+      await fs.writeFile(filePath, '{}')
+      await fs.chmod(filePath, 0o000)
+
+      try {
+         const result = await discoverMigrations(tempDir)
+
+         expect(result.migrations).toEqual([])
+         expect(result.findings).toHaveLength(1)
+         expect(result.findings[0].code).toBe('M011')
+         expect(result.findings[0].level).toBe('error')
+         expect(result.findings[0].file).toBe(
+            '20261216000001_create_widgets.test'
+         )
+      } finally {
+         await fs.chmod(filePath, 0o644)
+      }
+   })
+
+   it('reports M009 when a loader returns a different version than the file name', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(
+            _filePath: string,
+            content: Uint8Array
+         ): Promise<MigrationInterface> {
+            return {
+               version: '20261216999999',
+               name: 'create_widgets',
+               kind: 'test',
+               checksum: migrationChecksum(content),
+               transactional: true,
+               async up(): Promise<void> {
+                  return undefined
+               },
+            }
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         '{}'
+      )
+
+      const result = await discoverMigrations(tempDir)
+
+      expect(result.migrations).toEqual([])
+      expect(result.findings).toHaveLength(1)
+      expect(result.findings[0].code).toBe('M009')
+      expect(result.findings[0].level).toBe('error')
+      expect(result.findings[0].file).toBe('20261216000001_create_widgets.test')
+   })
+
+   it('reports M009 when a loader returns a different name than the file name', async () => {
+      Migration.clearLoaders()
+      Migration.addLoader({
+         accepts(filePath: string): boolean {
+            return filePath.endsWith('.test')
+         },
+         async load(
+            _filePath: string,
+            content: Uint8Array
+         ): Promise<MigrationInterface> {
+            return {
+               version: '20261216000001',
+               name: 'other_name',
+               kind: 'test',
+               checksum: migrationChecksum(content),
+               transactional: true,
+               async up(): Promise<void> {
+                  return undefined
+               },
+            }
+         },
+      })
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         '{}'
+      )
+
+      const result = await discoverMigrations(tempDir)
+
+      expect(result.migrations).toEqual([])
+      expect(result.findings).toHaveLength(1)
+      expect(result.findings[0].code).toBe('M009')
+      expect(result.findings[0].level).toBe('error')
+      expect(result.findings[0].file).toBe('20261216000001_create_widgets.test')
+   })
 })

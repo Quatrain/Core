@@ -14,10 +14,14 @@ import type {
 export interface MemoryMigrationTargetOptionsInterface {
    /** Optional opaque backend handle exposed on the target. */
    backend?: unknown
+   /** Optional shared lock registry mapping lock keys to owner identifiers. */
+   locks?: Map<string, string>
 }
 
 const sleepMs = (ms: number): Promise<void> =>
    new Promise((resolve) => setTimeout(resolve, ms))
+
+let nextOwnerId = 1
 
 /**
  * In-memory migration target for unit tests and examples.
@@ -32,6 +36,10 @@ export class MemoryMigrationTarget implements MigrationTargetInterface {
    public records: AppliedMigrationInterface[] = []
    /** Optional error thrown by `applied()` when set. */
    public failApplied?: Error
+   /** Optional error thrown when writing the tracking record in `applyAndRecord()`. */
+   public failRecord?: Error
+   /** Optional error thrown by `unlock()` when set. */
+   public failUnlock?: Error
    /** Optional lock key currently held by another owner, causing `lock()` to wait and time out. */
    public lockHeldBy?: string
    /** Number of successful `lock()` acquisitions. */
@@ -39,13 +47,16 @@ export class MemoryMigrationTarget implements MigrationTargetInterface {
    /** Number of `unlock()` calls. */
    public unlockCalls = 0
 
+   private readonly _locks: Map<string, string>
+
    /**
     * Creates a new in-memory migration target.
     *
-    * @param options - Optional configuration containing a backend handle.
+    * @param options - Optional configuration containing a backend handle and shared lock registry.
     */
    constructor(options?: MemoryMigrationTargetOptionsInterface) {
       this.backend = options?.backend
+      this._locks = options?.locks ?? new Map<string, string>()
    }
 
    /**
@@ -58,10 +69,15 @@ export class MemoryMigrationTarget implements MigrationTargetInterface {
       fn: (session: MigrationSessionInterface) => Promise<T>
    ): Promise<T> {
       const target = this
+      const ownerId = `session-${nextOwnerId++}`
+
       const session: MigrationSessionInterface = {
          async lock(key: string, timeoutMs: number): Promise<void> {
             const deadline = Date.now() + timeoutMs
-            while (target.lockHeldBy === key) {
+            while (
+               target.lockHeldBy === key ||
+               (target._locks.has(key) && target._locks.get(key) !== ownerId)
+            ) {
                if (Date.now() >= deadline) {
                   throw new MigrationError(
                      'M008',
@@ -70,10 +86,17 @@ export class MemoryMigrationTarget implements MigrationTargetInterface {
                }
                await sleepMs(10)
             }
+            target._locks.set(key, ownerId)
             target.lockCalls += 1
          },
-         async unlock(_key: string): Promise<void> {
+         async unlock(key: string): Promise<void> {
             target.unlockCalls += 1
+            if (target._locks.get(key) === ownerId) {
+               target._locks.delete(key)
+            }
+            if (target.failUnlock) {
+               throw target.failUnlock
+            }
          },
          async ensureTracking(): Promise<void> {
             return undefined
@@ -82,9 +105,62 @@ export class MemoryMigrationTarget implements MigrationTargetInterface {
             if (target.failApplied) {
                throw target.failApplied
             }
-            return [...target.records]
+            return target.records.map((record) => ({ ...record }))
          },
-         async apply(
+         async applyAndRecord(
+            migration: MigrationInterface,
+            options: ApplyOptionsInterface
+         ): Promise<ApplyReportInterface> {
+            const startedAt = Date.now()
+            if (migration.transactional) {
+               const stateSnapshot = structuredClone(target.state)
+               const recordsSnapshot = structuredClone(target.records)
+               try {
+                  await migration.up(options.context)
+                  if (target.failRecord) {
+                     throw target.failRecord
+                  }
+                  target.records.push({
+                     version: migration.version,
+                     name: migration.name,
+                     kind: migration.kind,
+                     checksum: migration.checksum,
+                     appliedAt: new Date().toISOString(),
+                     status: 'done',
+                  })
+               } catch (err) {
+                  target.state = stateSnapshot
+                  target.records = recordsSnapshot
+                  throw err
+               }
+               return {
+                  durationMs: Date.now() - startedAt,
+                  recovered: [],
+               }
+            }
+
+            const record: AppliedMigrationInterface = {
+               version: migration.version,
+               name: migration.name,
+               kind: migration.kind,
+               checksum: migration.checksum,
+               appliedAt: new Date().toISOString(),
+               status: 'started',
+            }
+            target.records.push(record)
+            await migration.up(options.context)
+            if (target.failRecord) {
+               throw target.failRecord
+            }
+            record.status = 'done'
+            record.appliedAt = new Date().toISOString()
+
+            return {
+               durationMs: Date.now() - startedAt,
+               recovered: [],
+            }
+         },
+         async dryRun(
             migration: MigrationInterface,
             options: ApplyOptionsInterface
          ): Promise<ApplyReportInterface> {
@@ -104,18 +180,6 @@ export class MemoryMigrationTarget implements MigrationTargetInterface {
                durationMs: Date.now() - startedAt,
                recovered: [],
             }
-         },
-         async record(
-            migration: MigrationInterface,
-            _report: ApplyReportInterface
-         ): Promise<void> {
-            target.records.push({
-               version: migration.version,
-               name: migration.name,
-               kind: migration.kind,
-               checksum: migration.checksum,
-               appliedAt: new Date().toISOString(),
-            })
          },
       }
 

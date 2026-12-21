@@ -27,3 +27,7 @@ Read them in this order:
 
 * [backend](invariants/backend.md) - Data objects, queries, soft delete, adapter registry.
 * [backend-postgres](invariants/backend-postgres.md) - Row isolation, session settings, pool and connection lifecycle.
+
+# Package map
+
+* [Package map](package-map.md) - Every package, its kind, socle, dependencies, tests and compliance (generated).

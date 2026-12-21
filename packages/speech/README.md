@@ -15,6 +15,7 @@ Model-agnostic, local-first speech synthesis for Quatrain applications.
 |---|---|---|
 | `@quatrain/speech-browser` | browser | Web Speech API (on-device, no network) |
 | `@quatrain/speech-api` | browser | any endpoint returning audio (cloud models) |
+| `@quatrain/speech-elevenlabs` | server / browser | ElevenLabs Scribe v2 Realtime streaming STT |
 
 ## HOWTO
 
@@ -35,4 +36,66 @@ await speech.speak('Your report is ready. It covers the last seven days.', { loc
 })
 
 speech.stop() // interrupt
+```
+
+## Speech to text
+
+`@quatrain/speech` also defines a provider-agnostic streaming speech-to-text contract and pure building blocks for voice interfaces:
+
+- **Contract** (`SpeechToTextProviderInterface`, `SpeechToTextSessionInterface`, `SpeechToTextEventsInterface`, `SpeechToTextOptionsInterface`, `SpeechToTextError`): streams 16-bit little-endian mono PCM chunks, distinguishes interim (`onPartial`) from committed (`onFinal`) transcripts, supports `manual` or `provider` end-of-utterance detection, and normalizes errors into `auth | quota | rate_limited | input | transport | closed | provider`.
+- **Latency tracking** (`createLatencyTracker`, `withLatency`): measures `endOfSpeechToFirstPartialMs`, `endOfSpeechToFinalMs`, and `firstPartialAt` per utterance without coupling to any provider.
+- **Voice activity detection** (`EnergyVoiceActivityDetector`, `pcm16ToFloat32`, `float32ToPcm16`): pure, DOM-free RMS detector emitting `'speech-start'` and `'speech-end'` transitions, paired with clamped little-endian PCM16 conversion helpers.
+- **Barge-in** (`BargeIn`): wraps STT events and accepts local VAD `speech-start` signals to stop an active `SpeechController` once per utterance (re-armed on `onFinal`).
+
+### Barge-in & latency example
+
+```typescript
+import {
+   BargeIn,
+   createLatencyTracker,
+   EnergyVoiceActivityDetector,
+   float32ToPcm16,
+   SpeechController,
+   withLatency,
+   type SpeechToTextProviderInterface,
+} from '@quatrain/speech'
+
+function startVoiceLoop(provider: SpeechToTextProviderInterface, speech: SpeechController) {
+   const vad = new EnergyVoiceActivityDetector({ threshold: 0.02, minSpeechFrames: 2, hangoverFrames: 8 })
+   const latency = createLatencyTracker()
+   const bargeIn = new BargeIn(speech, {
+      onBargeIn: () => {
+         // Record interruption metric or update UI state
+      },
+   })
+
+   const events = withLatency(
+      bargeIn.attach({
+         onPartial: (text) => {
+            // Render interim transcript
+            void text
+         },
+         onFinal: (text) => {
+            const metrics = latency.snapshot()
+            latency.reset()
+            void text
+            void metrics
+         },
+      }),
+      latency,
+   )
+
+   const session = provider.open({ locale: 'en-US', sampleRate: 16000, endOfUtterance: 'manual' }, events)
+
+   return (frame: Float32Array) => {
+      const transition = vad.process(frame)
+      if (transition === 'speech-start') {
+         bargeIn.onVoiceStart()
+      } else if (transition === 'speech-end') {
+         latency.markEndOfSpeech()
+         session.endUtterance()
+      }
+      session.sendAudio(float32ToPcm16(frame))
+   }
+}
 ```

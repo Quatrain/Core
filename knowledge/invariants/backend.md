@@ -33,6 +33,7 @@ Each invariant names where it is enforced today. A change that breaks one is a b
 
     Until it is aligned, set `softDelete` explicitly and do not rely on the default.
 - **I5 - Errors.** Backend failures surface as `BackendError` or typed errors from
-  `@quatrain/types` (`NotFoundError`, `GoneError`, …), see `rules` R1.
+  `@quatrain/types` (`NotFoundError`, `GoneError`, …), see `rules` R1. Exception: an unknown
+  alias in `Backend.getBackend()` throws a plain `Error` (I1).
 - **I6 - Uniqueness.** Unique properties are enforced by the adapter and reported as a typed
   unique-constraint error, not as a raw driver error. (`UniqueConstraintError.ts`)

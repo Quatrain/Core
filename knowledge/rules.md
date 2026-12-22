@@ -55,8 +55,10 @@ units under `architecture/` and `methodology/` in this folder extend some of the
   ```
 - R3.3: Every runtime import of the package is listed in `dependencies` (not only hoisted by the
   workspace).
-- The current gaps are listed per package in the generated [package map](package-map.md)
-  (Notes column). New and touched packages comply; the rest is debt.
+- The generated [package map](package-map.md) (Notes column) checks only part of R3.2: the
+  licence, the `files` whitelist and the repository hostname. `main`, `types`, the `repository`
+  directory, R3.1 and R3.3 are not checked by it; reviewers check them. New and touched packages
+  comply; the rest is debt.
 
 ## R4. Third-party dependencies
 

@@ -3253,6 +3253,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@quatrain/backend-migrations@workspace:packages/backend-migrations"
   dependencies:
+    "@noble/hashes": "npm:^1.8.0"
     "@quatrain/backend": "workspace:*"
     "@quatrain/core": "workspace:*"
     typescript: "npm:^5.2.2"

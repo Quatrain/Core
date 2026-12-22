@@ -5,11 +5,12 @@
  */
 
 import { BundleFileSystemInterface, Okf, OkfFormatError, OkfProfileInterface, parseOkfDocument } from '@quatrain/okf'
+import { isAlias, isMap, isPair, isScalar, parseDocument } from 'yaml'
 import { baseName, OkfBundle, OkfConceptFilterInterface } from './bundle/OkfBundle'
 import * as operations from './operations/concepts'
 import * as bundleOperations from './operations/bundleOperations'
 import { conversionChain } from './conversions'
-import { checkContentHash, OkfContentProfileInterface } from './hash/contentHash'
+import { checkContentHash, contentHash, contentHashKey, OkfContentProfileInterface } from './hash/contentHash'
 import {
    OkfActionContextInterface,
    OkfContentVersionModuleInterface,
@@ -28,6 +29,253 @@ export const OKF_DEFAULT_VERSION = '0.2'
 
 /** Version modules shipped with this package, registered on load. */
 export const OKF_BUILT_IN_VERSIONS: readonly OkfContentVersionModuleInterface[] = [okfV0_2, okfV0_3]
+
+function lineEnd(text: string, from: number): number {
+   const index = text.indexOf('\n', from)
+   return index < 0 ? text.length : index + 1
+}
+
+const HASH_YAML_PARSE_OPTIONS = {
+   version: '1.2' as const,
+   schema: 'core' as const,
+   uniqueKeys: true,
+   prettyErrors: false,
+}
+
+type SpliceHashResultType = { ok: true; text: string } | { ok: false; reason: string }
+
+function hashColumnAt(block: string, offset: number): number {
+   if (offset <= 0) {
+      return 0
+   }
+   const prevNewline = block.lastIndexOf('\n', offset - 1)
+   return prevNewline < 0 ? offset : offset - (prevNewline + 1)
+}
+
+function isHashRootMapIndented(block: string, rootMap: { items: unknown[] }): boolean {
+   for (const item of rootMap.items) {
+      if (isPair(item) && item.key && typeof item.key === 'object' && 'range' in item.key) {
+         const range = (item.key as { range?: readonly number[] | null }).range
+         if (range && hashColumnAt(block, range[0]) !== 0) {
+            return true
+         }
+      }
+   }
+   return false
+}
+
+function readsBackAsPlainHashString(value: string): boolean {
+   if (
+      value === '' ||
+      /[\r\n\u0085\u2028\u2029\x00-\x1f\x7f]/.test(value) ||
+      value.trim() !== value
+   ) {
+      return false
+   }
+   const doc = parseDocument(`k: ${value}\n`, HASH_YAML_PARSE_OPTIONS)
+   if (doc.errors.length > 0 || !isMap(doc.contents)) {
+      return false
+   }
+   const data = doc.toJS() as Record<string, unknown>
+   return typeof data?.k === 'string' && data.k === value
+}
+
+function isHashPlainObject(value: unknown): value is Record<string, unknown> {
+   return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Date)
+}
+
+function hashValuesDeepEqual(a: unknown, b: unknown): boolean {
+   if (Object.is(a, b)) {
+      return true
+   }
+   if (a instanceof Date && b instanceof Date) {
+      return Object.is(a.getTime(), b.getTime())
+   }
+   if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) {
+         return false
+      }
+      for (let i = 0; i < a.length; i += 1) {
+         if (!hashValuesDeepEqual(a[i], b[i])) {
+            return false
+         }
+      }
+      return true
+   }
+   if (isHashPlainObject(a) && isHashPlainObject(b)) {
+      const aKeys = Object.keys(a)
+      const bKeys = Object.keys(b)
+      if (aKeys.length !== bKeys.length) {
+         return false
+      }
+      for (const key of aKeys) {
+         if (!Object.prototype.hasOwnProperty.call(b, key) || !hashValuesDeepEqual(a[key], b[key])) {
+            return false
+         }
+      }
+      return true
+   }
+   return false
+}
+
+function verifyHashSplice(
+   originalBlock: string,
+   editedBlock: string,
+   hashKey: string,
+   hashValue: string
+): boolean {
+   const origDoc = parseDocument(originalBlock, HASH_YAML_PARSE_OPTIONS)
+   const nextDoc = parseDocument(editedBlock, HASH_YAML_PARSE_OPTIONS)
+   if (origDoc.errors.length > 0 || nextDoc.errors.length > 0 || !isMap(nextDoc.contents)) {
+      return false
+   }
+   const origData = origDoc.contents === null ? {} : origDoc.toJS()
+   const nextData = nextDoc.toJS()
+   if (!isHashPlainObject(origData) || !isHashPlainObject(nextData)) {
+      return false
+   }
+   if (typeof nextData[hashKey] !== 'string' || nextData[hashKey] !== hashValue) {
+      return false
+   }
+   for (const key of Object.keys(origData)) {
+      if (key === hashKey) {
+         continue
+      }
+      if (!Object.prototype.hasOwnProperty.call(nextData, key) || !hashValuesDeepEqual(origData[key], nextData[key])) {
+         return false
+      }
+   }
+   for (const key of Object.keys(nextData)) {
+      if (key !== hashKey && !Object.prototype.hasOwnProperty.call(origData, key)) {
+         return false
+      }
+   }
+   return true
+}
+
+/**
+ * Splices or inserts a content hash scalar in frontmatter without re-serialising other keys.
+ * Refuses empty scalars, anchors/aliases, multi-line/block scalars, flow mappings, indented
+ * root mappings, and any splice that fails post-edit reparse verification.
+ *
+ * @param text - Full concept file text.
+ * @param hashKey - Frontmatter key holding the content hash.
+ * @param hashValue - Computed content hash string.
+ * @returns Updated text or failure reason.
+ */
+function spliceContentHash(text: string, hashKey: string, hashValue: string): SpliceHashResultType {
+   const bom = text.startsWith('\ufeff') ? '\ufeff' : ''
+   const content = text.slice(bom.length)
+   const firstEnd = lineEnd(content, 0)
+   const firstLine = content.slice(0, firstEnd).replace(/\r?\n$/, '')
+   if (firstLine !== '---' || (firstEnd === content.length && !content.endsWith('\n'))) {
+      return { ok: false, reason: 'non-standard frontmatter fence' }
+   }
+   const eol = content.slice(firstEnd - 2, firstEnd) === '\r\n' ? '\r\n' : '\n'
+   let closeStart = -1
+   let cursor = firstEnd
+   while (cursor < content.length) {
+      const end = lineEnd(content, cursor)
+      if (content.slice(cursor, end).replace(/\r?\n$/, '') === '---') {
+         closeStart = cursor
+         break
+      }
+      cursor = end
+   }
+   if (closeStart < 0) {
+      return { ok: false, reason: 'non-standard frontmatter fence' }
+   }
+
+   const block = content.slice(firstEnd, closeStart)
+   const parsed = parseDocument(block, HASH_YAML_PARSE_OPTIONS)
+   if (parsed.errors.length > 0) {
+      return { ok: false, reason: 'frontmatter could not be parsed' }
+   }
+   if (parsed.contents !== null && !isMap(parsed.contents)) {
+      return { ok: false, reason: 'frontmatter is not a mapping' }
+   }
+   if (isMap(parsed.contents) && parsed.contents.flow) {
+      return { ok: false, reason: 'inside a flow mapping' }
+   }
+   if (isMap(parsed.contents) && isHashRootMapIndented(block, parsed.contents)) {
+      return { ok: false, reason: 'root mapping is indented' }
+   }
+
+   let nextBlock: string | undefined
+   if (isMap(parsed.contents)) {
+      for (const item of parsed.contents.items) {
+         if (isPair(item) && isScalar(item.key) && String(item.key.value) === hashKey) {
+            if (item.value === null || item.value === undefined) {
+               return { ok: false, reason: 'empty scalar' }
+            }
+            if (isAlias(item.value)) {
+               return { ok: false, reason: 'anchor or alias' }
+            }
+            if (!isScalar(item.value) || !item.value.range) {
+               return { ok: false, reason: 'not a single-line scalar' }
+            }
+            if (typeof item.value.anchor === 'string' && item.value.anchor !== '') {
+               return { ok: false, reason: 'anchor or alias' }
+            }
+            const style = item.value.type
+            if (style === 'BLOCK_LITERAL' || style === 'BLOCK_FOLDED') {
+               return { ok: false, reason: 'multi-line or block scalar' }
+            }
+            if (style !== 'PLAIN' && style !== 'QUOTE_SINGLE' && style !== 'QUOTE_DOUBLE') {
+               return { ok: false, reason: 'multi-line or block scalar' }
+            }
+            const start = item.value.range[0]
+            let end = item.value.range[1]
+            const raw = block.slice(start, end)
+            if (/[\r\n]/.test(raw)) {
+               return { ok: false, reason: 'multi-line or block scalar' }
+            }
+            if (style === 'QUOTE_DOUBLE' && (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"'))) {
+               return { ok: false, reason: 'multi-line or block scalar' }
+            }
+            if (style === 'QUOTE_SINGLE' && (raw.length < 2 || !raw.startsWith("'") || !raw.endsWith("'"))) {
+               return { ok: false, reason: 'multi-line or block scalar' }
+            }
+            if (style === 'PLAIN') {
+               while (end > start && (block[end - 1] === ' ' || block[end - 1] === '\t')) {
+                  end -= 1
+               }
+               if (end <= start) {
+                  return { ok: false, reason: 'empty scalar' }
+               }
+            }
+            let replacement: string
+            if (style === 'PLAIN' && readsBackAsPlainHashString(hashValue)) {
+               replacement = hashValue
+            } else if (
+               style === 'QUOTE_SINGLE' &&
+               !hashValue.includes("'") &&
+               !/[\r\n\u0085\u2028\u2029]/.test(hashValue)
+            ) {
+               replacement = `'${hashValue}'`
+            } else {
+               replacement = JSON.stringify(hashValue)
+            }
+            nextBlock = block.slice(0, start) + replacement + block.slice(end)
+            break
+         }
+      }
+   }
+
+   if (nextBlock === undefined) {
+      const prefix = block !== '' && !block.endsWith('\n') ? `${block}${eol}` : block
+      nextBlock = `${prefix}${hashKey}: ${JSON.stringify(hashValue)}${eol}`
+   }
+
+   if (!verifyHashSplice(block, nextBlock, hashKey, hashValue)) {
+      return { ok: false, reason: 'edited frontmatter did not reparse as expected' }
+   }
+
+   return {
+      ok: true,
+      text: bom + content.slice(0, firstEnd) + nextBlock + content.slice(closeStart),
+   }
+}
 
 /**
  * Versioned OKF content: detects the version of a bundle and gives its module.
@@ -262,8 +510,22 @@ export class OkfContent extends Okf {
       }
 
       if (ctx.contentHash !== false) {
+         const refusedFiles = new Set(
+            findings
+               .filter(
+                  (finding) =>
+                     finding.file !== undefined &&
+                     (finding.code === 'C006' || finding.code === 'C010' || finding.code === 'C013')
+               )
+               .map((finding) => finding.file!)
+         )
+         const hashKey = contentHashKey(ctx.contentHash?.producer)
          for (const [path, text] of files.entries()) {
-            if (text === originals.get(path) || !targetModule.isConceptFile(baseName(path))) {
+            if (
+               refusedFiles.has(path) ||
+               text === originals.get(path) ||
+               !targetModule.isConceptFile(baseName(path))
+            ) {
                continue
             }
             try {
@@ -271,8 +533,22 @@ export class OkfContent extends Okf {
                if (typeof document.frontmatter.type !== 'string' || document.frontmatter.type.trim() === '') {
                   continue
                }
-               operations.applyContentHash(document, ctx)
-               files.set(path, targetModule.serialize(document))
+               const spliced = spliceContentHash(text, hashKey, contentHash(document.body))
+               if (!spliced.ok) {
+                  findings.push({
+                     code: 'C010',
+                     level: 'error',
+                     file: path,
+                     key: hashKey,
+                     message: `${hashKey} in ${path} cannot be updated in place (${spliced.reason}); update it by hand and convert again`,
+                  })
+                  const original = originals.get(path)
+                  if (original !== undefined) {
+                     files.set(path, original)
+                  }
+                  continue
+               }
+               files.set(path, spliced.text)
             } catch (error) {
                if (!(error instanceof OkfFormatError)) {
                   throw error

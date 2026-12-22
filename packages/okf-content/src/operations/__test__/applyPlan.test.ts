@@ -75,7 +75,7 @@ describe('applyPlan', () => {
 
       const rootIndex = await fs.read('index.md')
       expect(rootIndex).toContain('okf_version: "0.3"')
-      expect(rootIndex).toContain('title: Acme')
+      expect(rootIndex).toContain('title: "Acme"')
    })
 
    it('refuses a plan with C010 findings, names the file, and leaves the file system unchanged', async () => {

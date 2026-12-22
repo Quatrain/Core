@@ -5,12 +5,22 @@
   "description": "Migration manager for Quatrain backend",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "bun": "./src/index.ts",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
   "bun": "src/index.ts",
   "files": [
     "src/",
     "dist/"
   ],
   "dependencies": {
+    "@noble/hashes": "^1.8.0",
     "@quatrain/backend": "workspace:*",
     "@quatrain/core": "workspace:*",
     "umzug": "^3.8.0"

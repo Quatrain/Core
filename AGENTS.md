@@ -42,8 +42,10 @@ Further Core-specific guides:
   forge tool of the Quatrain projects: `knowledge.yaml` (composition manifest of this rule set)
   and `knowledge.lock.json` (pinned base). Nothing in it is needed to build, test or use Core.
   See [`.tycho/README.md`](.tycho/README.md).
-- Install `tycho`: `curl -fsSL https://git.qtrn.io/Tycho/dist/raw/branch/main/install.sh | bash`
-  (installs into `~/.local/bin`). Check forge access with `tycho forge auth status`.
+- **Agents never install tooling.** If `tycho` is not on `PATH`, stop and ask the maintainer; do
+  not download or run an installer yourself. The installation procedure for humans (pinned
+  checksums, no pipe to a shell) is in [`.tycho/README.md`](.tycho/README.md). Check forge access
+  with `tycho forge auth status`.
 
 ## Forge: everything goes through `tycho forge`
 
@@ -55,9 +57,12 @@ read-only mirror (no push, issue or PR there). Never call the forge API with `cu
 | Branch from `develop` | `tycho forge checkout develop && tycho forge pull origin develop && tycho forge checkout -b feat/<issue>-<topic>` |
 | Commit and push | `tycho forge commit -m "<conventional commit>"`, `tycho forge push -u origin <branch>` |
 | Issue | `tycho forge issue create --title "<title>" --body-file <file>` |
-| Pull request | `tycho forge pr create --draft --base develop --title "<title>" --body "Closes #<issue> …"` |
+| Pull request | `tycho forge pr create --base develop --title "WIP: <title>" --body "Closes #<issue> …"` |
 | Read an issue or PR with its comments | `tycho forge issue view <n> --comments` |
 | CI runs | `tycho forge run list` |
+
+**Draft convention (single):** a pull request that is not ready for review has a title starting
+with `WIP: `. Removing the prefix asks for review. Do not rely on any other draft marker.
 
 ## Commands
 

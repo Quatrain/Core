@@ -150,9 +150,9 @@
     "last_published": "2026-06-09T14:30:36.173Z"
   },
   "@quatrain/backend-migrations": {
-    "version": "1.1.6",
-    "hash": "LRsL3HQOxoAVnaHttrqgWOVy99c=-68436f89b90bbfe430be4d5a508994101420c7eb874d6589faecb55276bb4068",
-    "last_published": "2026-05-24T08:09:53.224Z"
+    "version": "1.1.7-beta.0",
+    "hash": "JCrWgX0IHOY+7r/bpSqBDw77lU4=-d5f891adfd77fa17c35d01aa8aa461c16916cd244c79550dbbd0c730678d13ba",
+    "last_published": "2026-12-22T15:38:12.763Z"
   },
   "@quatrain/code": {
     "version": "1.1.4",
@@ -475,8 +475,8 @@
     "last_published": "2026-11-18T11:07:09.433Z"
   },
   "@quatrain/okf-content": {
-    "version": "0.1.0-beta.4",
-    "hash": "WLPklSBb70ku+wEU3MwauK5My6M=-83ffe1374c1bc63422802d3d12a590a978ea61c2ba65f5a0316e5e3a7a228d3b",
-    "last_published": "2026-12-21T11:03:07.792Z"
+    "version": "0.1.0-beta.5",
+    "hash": "vDvrsgQKPw8I4z6ounRx5UEM66I=-83ffe1374c1bc63422802d3d12a590a978ea61c2ba65f5a0316e5e3a7a228d3b",
+    "last_published": "2026-12-22T15:39:08.917Z"
   }
 }

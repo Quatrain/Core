@@ -1,5 +1,8 @@
 import { MigrationError } from '@quatrain/backend-migrations'
-import { splitSqlStatements } from './splitSqlStatements'
+import {
+   isTransactionControlStatement,
+   splitSqlStatements,
+} from './splitSqlStatements'
 
 describe('splitSqlStatements', () => {
    it('should split simple statements delimited by semicolons', () => {
@@ -117,6 +120,18 @@ describe('splitSqlStatements', () => {
       expect(statements).toHaveLength(2)
       expect(statements[0]).toContain('CREATE TABLE orders')
       expect(statements[1]).toContain('CREATE TABLE items')
+   })
+
+   it('should end line comments on CR as well as LF and CRLF', () => {
+      const crStatements = splitSqlStatements('SELECT 1; -- c\rSELECT 2;')
+      expect(crStatements).toEqual(['SELECT 1', '-- c\rSELECT 2'])
+
+      const crlfStatements = splitSqlStatements('SELECT 1; -- c\r\nSELECT 2;')
+      expect(crlfStatements).toEqual(['SELECT 1', '-- c\r\nSELECT 2'])
+
+      expect(isTransactionControlStatement('-- c\rCOMMIT')).toBe(true)
+      expect(isTransactionControlStatement('-- c\r\nCOMMIT')).toBe(true)
+      expect(isTransactionControlStatement('-- c\nCOMMIT')).toBe(true)
    })
 
    it('should drop comments-only fragments and preserve exact trimmed statement text', () => {

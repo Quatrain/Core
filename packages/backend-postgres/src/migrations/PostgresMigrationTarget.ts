@@ -18,7 +18,9 @@ import {
    type PostgresTrackingProfileName,
 } from './profiles'
 import {
+   findUnquotedKeywordEndOffsets,
    isTransactionControlStatement,
+   skipLeadingTrivia,
    splitSqlStatements,
 } from './splitSqlStatements'
 
@@ -35,6 +37,12 @@ const EXISTING_OBJECT_CODES = new Set<string>([
 
 const PASSWORD_LITERAL_PATTERN =
    /\b((?:ENCRYPTED\s+)?PASSWORD\s+)(?:[Ee]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?\$\2\$)/gi
+const REDACTED_LITERAL = "'[redacted]'"
+const REDACTED_STATEMENT = '[redacted statement]'
+const POOLER_M004_MESSAGE =
+   'connection goes through a transaction pooler: session lock impossible, use a direct connection'
+const STALE_LOCK_SUFFIX =
+   '; the advisory lock could not be released on the server backend (check for a stale lock)'
 
 const sleepMs = (ms: number): Promise<void> =>
    new Promise((resolve) => setTimeout(resolve, ms))
@@ -113,8 +121,80 @@ function readRowValue(row: unknown, key: string): unknown {
    return Reflect.get(row, key)
 }
 
+function startsWithStringLiteral(sql: string, index: number): boolean {
+   if (index >= sql.length) {
+      return false
+   }
+   const ch = sql[index]
+   if (ch === "'") {
+      return true
+   }
+   if (
+      (ch === 'E' ||
+         ch === 'e' ||
+         ch === 'N' ||
+         ch === 'n' ||
+         ch === 'B' ||
+         ch === 'b' ||
+         ch === 'X' ||
+         ch === 'x') &&
+      index + 1 < sql.length &&
+      sql[index + 1] === "'"
+   ) {
+      return true
+   }
+   if (
+      (ch === 'U' || ch === 'u') &&
+      index + 2 < sql.length &&
+      sql[index + 1] === '&' &&
+      sql[index + 2] === "'"
+   ) {
+      return true
+   }
+   return false
+}
+
+function isRedactedPasswordValid(redacted: string): boolean {
+   try {
+      const offsets = findUnquotedKeywordEndOffsets(redacted, 'PASSWORD')
+      for (const endOffset of offsets) {
+         let i = endOffset
+         while (i < redacted.length && /\s/.test(redacted[i])) {
+            i++
+         }
+         if (!redacted.startsWith(REDACTED_LITERAL, i)) {
+            return false
+         }
+         const afterLiteral = skipLeadingTrivia(
+            redacted,
+            i + REDACTED_LITERAL.length
+         )
+         if (startsWithStringLiteral(redacted, afterLiteral)) {
+            return false
+         }
+      }
+      return true
+   } catch {
+      return false
+   }
+}
+
 function redactStatementPasswords(statement: string): string {
-   return statement.replace(PASSWORD_LITERAL_PATTERN, "$1'[redacted]'")
+   let initialOffsets: number[]
+   try {
+      initialOffsets = findUnquotedKeywordEndOffsets(statement, 'PASSWORD')
+   } catch {
+      return REDACTED_STATEMENT
+   }
+   if (initialOffsets.length === 0) {
+      return statement
+   }
+
+   const redacted = statement.replace(PASSWORD_LITERAL_PATTERN, "$1'[redacted]'")
+   if (redacted === statement || !isRedactedPasswordValid(redacted)) {
+      return REDACTED_STATEMENT
+   }
+   return redacted
 }
 
 function assertNoTransactionControl(statements: readonly string[]): void {
@@ -262,14 +342,30 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
 
       const releaseLockBestEffort = async (
          lockResource: string
-      ): Promise<void> => {
+      ): Promise<boolean> => {
          try {
-            await pgSession.query('SELECT pg_advisory_unlock(hashtext($1))', [
-               lockResource,
-            ])
+            const res = await pgSession.query(
+               'SELECT pg_advisory_unlock(hashtext($1)) AS unlocked',
+               [lockResource]
+            )
+            const firstRow: unknown = res.rows[0]
+            return (
+               readRowValue(firstRow, 'unlocked') === true ||
+               readRowValue(firstRow, 'pg_advisory_unlock') === true
+            )
          } catch {
-            // Ignore unlock error while failing with M004
+            return false
          }
+      }
+
+      const throwPoolerError = async (
+         lockResource: string
+      ): Promise<never> => {
+         const released = await releaseLockBestEffort(lockResource)
+         const message = released
+            ? POOLER_M004_MESSAGE
+            : `${POOLER_M004_MESSAGE}${STALE_LOCK_SUFFIX}`
+         throw new MigrationError('M004', message)
       }
 
       const insertRecord = async (
@@ -451,11 +547,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
                readRowValue(pid2Res.rows[0], 'pid') ??
                readRowValue(pid2Res.rows[0], 'pg_backend_pid')
             if (pid1 === undefined || pid1 === null || pid1 !== pid2) {
-               await releaseLockBestEffort(lockResource)
-               throw new MigrationError(
-                  'M004',
-                  'connection goes through a transaction pooler: session lock impossible, use a direct connection'
-               )
+               await throwPoolerError(lockResource)
             }
 
             const lockRes = await pgSession.query(
@@ -468,11 +560,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
                   ? rawCount
                   : Number.parseInt(String(rawCount ?? '0'), 10)
             if (Number.isNaN(lockCount) || lockCount !== 1) {
-               await releaseLockBestEffort(lockResource)
-               throw new MigrationError(
-                  'M004',
-                  'connection goes through a transaction pooler: session lock impossible, use a direct connection'
-               )
+               await throwPoolerError(lockResource)
             }
          },
 

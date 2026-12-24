@@ -827,7 +827,7 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
       expect(tableCheck.rows[0].rel).toBeNull()
    })
 
-   test('never leaks secrets from real pg error message, detail, or where/internalQuery', async () => {
+   test('never leaks secrets from real pg error message, detail, where, or internalQuery', async () => {
       const secretPw = 'S3cr3t-acme-pw'
       await adapter.rawQuery(
          `CREATE TABLE "${objectSchema}"."secrets" (val text UNIQUE NOT NULL)`
@@ -837,24 +837,85 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
          [secretPw]
       )
 
-      const scenarios: Array<{ name: string; sql: string }> = [
+      const scenarios: Array<{
+         name: string
+         field: 'message' | 'detail' | 'where' | 'internalQuery'
+         sql: string
+      }> = [
          {
             name: 'message',
+            field: 'message',
             sql: `SELECT '${secretPw}'::int;`,
          },
          {
             name: 'detail',
+            field: 'detail',
             sql: `INSERT INTO "${objectSchema}"."secrets" (val) VALUES ('${secretPw}');`,
          },
          {
-            name: 'where_internal_query',
+            name: 'where',
+            field: 'where',
             sql: `DO $$ BEGIN EXECUTE 'SELECT 1 / 0 -- ${secretPw}'; END; $$;`,
+         },
+         {
+            name: 'internal_query',
+            field: 'internalQuery',
+            sql: `DO $$ BEGIN EXECUTE 'SELECT ${secretPw} FROM'; END; $$;`,
          },
       ]
 
-      const capturedLogs: string[] = []
+      const assertNoSecret = (
+         value: unknown,
+         secret: string,
+         seen: Set<unknown> = new Set()
+      ): void => {
+         if (typeof value === 'string') {
+            expect(value).not.toContain(secret)
+            return
+         }
+         if (value === null || value === undefined || typeof value !== 'object') {
+            return
+         }
+         if (seen.has(value)) {
+            return
+         }
+         seen.add(value)
+
+         if (Array.isArray(value)) {
+            for (const item of value) {
+               assertNoSecret(item, secret, seen)
+            }
+            return
+         }
+         if (value instanceof Map) {
+            for (const [k, v] of value.entries()) {
+               assertNoSecret(k, secret, seen)
+               assertNoSecret(v, secret, seen)
+            }
+            return
+         }
+         if (value instanceof Set) {
+            for (const item of value.values()) {
+               assertNoSecret(item, secret, seen)
+            }
+            return
+         }
+         if (value instanceof Error) {
+            assertNoSecret(value.name, secret, seen)
+            assertNoSecret(value.message, secret, seen)
+            assertNoSecret(value.stack, secret, seen)
+         }
+         for (const key of Reflect.ownKeys(value)) {
+            if (typeof key === 'string') {
+               expect(key).not.toContain(secret)
+            }
+            assertNoSecret(Reflect.get(value, key), secret, seen)
+         }
+      }
+
+      const capturedLogArgs: unknown[][] = []
       const capture = (...args: unknown[]): void => {
-         capturedLogs.push(args.map((a) => String(a)).join(' '))
+         capturedLogArgs.push(args)
       }
 
       const spies = [
@@ -878,6 +939,23 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
          const runner = new MigrationRunner()
 
          for (const scenario of scenarios) {
+            // 1. Verify the raw pg error actually carries the secret in the named field
+            let rawErr: unknown
+            try {
+               await adapter.withSession(async (pgSession) => {
+                  await pgSession.query(scenario.sql)
+               })
+            } catch (err) {
+               rawErr = err
+            }
+            expect(rawErr).toBeDefined()
+            expect(typeof rawErr).toBe('object')
+            expect(rawErr).not.toBeNull()
+            const fieldValue = Reflect.get(rawErr as object, scenario.field)
+            expect(typeof fieldValue).toBe('string')
+            expect(fieldValue).toContain(secretPw)
+
+            // 2. Run through MigrationRunner and assert no leak in findings, recovered, or logs
             const subDir = await fs.mkdtemp(
                path.join(os.tmpdir(), `quatrain-pg-sec-${scenario.name}-`)
             )
@@ -886,27 +964,19 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
                   path.join(subDir, `20261224000001_${scenario.name}.sql`),
                   scenario.sql
                )
-               capturedLogs.length = 0
+               capturedLogArgs.length = 0
                const report = await runner.run({ directory: subDir })
                expect(report.exitCode).toBe(1)
                expect(report.findings.some((f) => f.code === 'M001')).toBe(true)
 
-               for (const finding of report.findings) {
-                  expect(finding.message).not.toContain(secretPw)
-               }
-               for (const line of capturedLogs) {
-                  expect(line).not.toContain(secretPw)
-               }
+               assertNoSecret(report.findings, secretPw)
+               assertNoSecret(capturedLogArgs, secretPw)
+
                const trackingRows = await adapter.rawQuery(
                   `SELECT recovered FROM "${trackingSchema}"."schema_migrations"`
                )
                for (const row of trackingRows.rows) {
-                  const entries: string[] = Array.isArray(row.recovered)
-                     ? row.recovered
-                     : []
-                  for (const entry of entries) {
-                     expect(entry).not.toContain(secretPw)
-                  }
+                  assertNoSecret(row.recovered, secretPw)
                }
             } finally {
                await fs.rm(subDir, { recursive: true, force: true })

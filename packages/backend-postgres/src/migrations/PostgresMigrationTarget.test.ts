@@ -258,7 +258,7 @@ describe('PostgresMigrationTarget (unit)', () => {
          })
       })
 
-      it('attempts best-effort unlock and throws M004 when pg_backend_pid changes between separate statements', async () => {
+      it('attempts best-effort unlock and throws M004 with stale-lock suffix when unlock throws on pid mismatch', async () => {
          let pidCall = 0
          const { adapter, calls } = createFakeAdapter(async (sql) => {
             if (sql.includes('pg_try_advisory_lock')) {
@@ -288,8 +288,8 @@ describe('PostgresMigrationTarget (unit)', () => {
             }
             expect(caught).toBeInstanceOf(MigrationError)
             expect((caught as MigrationError).code).toBe('M004')
-            expect((caught as MigrationError).message).toContain(
-               'connection goes through a transaction pooler'
+            expect((caught as MigrationError).message).toBe(
+               '[MIG] connection goes through a transaction pooler: session lock impossible, use a direct connection; the advisory lock could not be released on the server backend (check for a stale lock)'
             )
          })
 
@@ -302,7 +302,40 @@ describe('PostgresMigrationTarget (unit)', () => {
          ])
       })
 
-      it('attempts best-effort unlock and throws M004 when only an unrelated advisory lock is held (matching lock count is 0)', async () => {
+      it('keeps M004 message unchanged when best-effort unlock returns true', async () => {
+         let pidCall = 0
+         const { adapter } = createFakeAdapter(async (sql) => {
+            if (sql.includes('pg_try_advisory_lock')) {
+               return emptyResult([{ acquired: true }])
+            }
+            if (sql.includes('pg_backend_pid() AS pid')) {
+               pidCall += 1
+               return emptyResult([{ pid: pidCall === 1 ? 1001 : 1002 }])
+            }
+            if (sql.includes('pg_advisory_unlock')) {
+               return emptyResult([{ unlocked: true }])
+            }
+            return emptyResult()
+         })
+
+         const target = new PostgresMigrationTarget({ adapter })
+
+         await target.withSession(async (session) => {
+            let caught: unknown
+            try {
+               await session.lock('acme.lock', 100)
+            } catch (err) {
+               caught = err
+            }
+            expect(caught).toBeInstanceOf(MigrationError)
+            expect((caught as MigrationError).code).toBe('M004')
+            expect((caught as MigrationError).message).toBe(
+               '[MIG] connection goes through a transaction pooler: session lock impossible, use a direct connection'
+            )
+         })
+      })
+
+      it('attempts best-effort unlock and appends stale-lock suffix to M004 when unlock returns false (matching lock count is 0)', async () => {
          const { adapter, calls } = createFakeAdapter(async (sql) => {
             if (sql.includes('pg_try_advisory_lock')) {
                return emptyResult([{ acquired: true }])
@@ -330,8 +363,8 @@ describe('PostgresMigrationTarget (unit)', () => {
             }
             expect(caught).toBeInstanceOf(MigrationError)
             expect((caught as MigrationError).code).toBe('M004')
-            expect((caught as MigrationError).message).toContain(
-               'connection goes through a transaction pooler'
+            expect((caught as MigrationError).message).toBe(
+               '[MIG] connection goes through a transaction pooler: session lock impossible, use a direct connection; the advisory lock could not be released on the server backend (check for a stale lock)'
             )
          })
 
@@ -407,6 +440,8 @@ describe('PostgresMigrationTarget (unit)', () => {
             'BEGIN',
             '/* c */ -- l\n  start transaction',
             'COMMIT',
+            '-- c\rCOMMIT',
+            '-- c\r\nCOMMIT',
             'end',
             'ROLLBACK',
             'ABORT',
@@ -475,7 +510,12 @@ describe('PostgresMigrationTarget (unit)', () => {
          const target = new PostgresMigrationTarget({ adapter })
 
          await target.withSession(async (session) => {
-            for (const badSql of ['COMMIT', 'SELECT 1; ROLLBACK', '/* c */ BEGIN']) {
+            for (const badSql of [
+               'COMMIT',
+               'SELECT 1; ROLLBACK',
+               '/* c */ BEGIN',
+               'SELECT 1; -- c\rCOMMIT;',
+            ]) {
                let caught: unknown
                try {
                   await session.query(badSql)
@@ -854,6 +894,49 @@ describe('PostgresMigrationTarget (unit)', () => {
             "CREATE ROLE acme_r PASSWORD '[redacted]'",
             "ALTER ROLE acme_r encrypted   password '[redacted]'",
             'CREATE TABLE acme_b (id int)',
+         ])
+      })
+
+      it('fails closed on password redaction when storeStatements is true', async () => {
+         const fake = createFakeAdapter(async (sql) => {
+            if (sql.startsWith('INSERT INTO')) {
+               return emptyResult([], 1)
+            }
+            return emptyResult()
+         })
+         const target = new PostgresMigrationTarget({
+            adapter: fake.adapter,
+            profile: 'supabase',
+            storeStatements: true,
+         })
+         const mig = makeSqlMigration(
+            [
+               "CREATE ROLE acme_r1 PASSWORD /* c */ 'x';",
+               "CREATE ROLE acme_r2 PASSWORD 'a'\n'b';",
+               "ALTER ROLE acme_r3 ENCRYPTED PASSWORD E'x';",
+               "INSERT INTO acme_notes (body) VALUES ('password');",
+            ].join('\n')
+         )
+
+         await target.withSession(async (session) => {
+            await session.applyAndRecord(mig, {
+               dryRun: false,
+               context: makeContext(session, fake.adapter),
+            })
+         })
+
+         const insertCall = fake.calls.find(
+            (c) =>
+               c.sql.startsWith(
+                  'INSERT INTO "supabase_migrations"."schema_migrations"'
+               ) && c.sql.includes('"statements"')
+         )
+         expect(insertCall).toBeDefined()
+         expect(insertCall?.params?.[1]).toEqual([
+            '[redacted statement]',
+            '[redacted statement]',
+            "ALTER ROLE acme_r3 ENCRYPTED PASSWORD '[redacted]'",
+            "INSERT INTO acme_notes (body) VALUES ('password')",
          ])
       })
 

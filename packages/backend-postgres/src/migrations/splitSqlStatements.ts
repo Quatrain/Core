@@ -152,7 +152,30 @@ function skipBlockComment(sql: string, startIndex: number): number {
    )
 }
 
-function skipLeadingTrivia(sql: string, start: number): number {
+function skipLineComment(sql: string, startIndex: number): number {
+   let i = startIndex + 2
+   while (i < sql.length && sql[i] !== '\n' && sql[i] !== '\r') {
+      i++
+   }
+   if (i < sql.length) {
+      if (sql[i] === '\r' && i + 1 < sql.length && sql[i + 1] === '\n') {
+         i += 2
+      } else {
+         i += 1
+      }
+   }
+   return i
+}
+
+/**
+ * Advances past leading whitespace, line comments (`--` terminated by `\n`, `\r`, or `\r\n`),
+ * and nested block comments (`/* ... *\/`) starting at `start`.
+ *
+ * @param sql - SQL text to scan.
+ * @param start - Starting character offset.
+ * @returns Character offset of the first non-trivia character or `sql.length`.
+ */
+export function skipLeadingTrivia(sql: string, start: number): number {
    let i = start
    while (i < sql.length) {
       if (isWhitespace(sql[i])) {
@@ -160,13 +183,7 @@ function skipLeadingTrivia(sql: string, start: number): number {
          continue
       }
       if (sql[i] === '-' && i + 1 < sql.length && sql[i + 1] === '-') {
-         i += 2
-         while (i < sql.length && sql[i] !== '\n') {
-            i++
-         }
-         if (i < sql.length && sql[i] === '\n') {
-            i++
-         }
+         i = skipLineComment(sql, i)
          continue
       }
       if (sql[i] === '/' && i + 1 < sql.length && sql[i + 1] === '*') {
@@ -218,13 +235,7 @@ export function splitSqlStatements(sql: string): string[] {
       }
 
       if (ch === '-' && i + 1 < sql.length && sql[i + 1] === '-') {
-         i += 2
-         while (i < sql.length && sql[i] !== '\n') {
-            i++
-         }
-         if (i < sql.length && sql[i] === '\n') {
-            i++
-         }
+         i = skipLineComment(sql, i)
          continue
       }
 
@@ -306,6 +317,96 @@ export function splitSqlStatements(sql: string): string[] {
    }
 
    return statements
+}
+
+/**
+ * Returns the end offsets (character index immediately after the keyword) of every unquoted
+ * occurrence of `keyword` (case-insensitive) in `sql`, skipping single-quoted strings, `E'...'`
+ * escape strings, double-quoted identifiers, dollar-quoted strings, line comments (`--`), and
+ * nested block comments (`/* ... *\/`).
+ *
+ * @param sql - SQL text to scan.
+ * @param keyword - SQL keyword to locate (compared case-insensitively).
+ * @returns Ordered list of character offsets immediately following each matched keyword.
+ */
+export function findUnquotedKeywordEndOffsets(
+   sql: string,
+   keyword: string
+): number[] {
+   const target = keyword.toUpperCase()
+   const offsets: number[] = []
+   let i = 0
+
+   while (i < sql.length) {
+      const ch = sql[i]
+
+      if (isWhitespace(ch)) {
+         i++
+         continue
+      }
+
+      if (ch === '-' && i + 1 < sql.length && sql[i + 1] === '-') {
+         i = skipLineComment(sql, i)
+         continue
+      }
+
+      if (ch === '/' && i + 1 < sql.length && sql[i + 1] === '*') {
+         i = skipBlockComment(sql, i)
+         continue
+      }
+
+      if (ch === "'") {
+         i = skipSingleQuotedString(sql, i)
+         continue
+      }
+
+      if (ch === '"') {
+         i = skipDoubleQuotedIdentifier(sql, i)
+         continue
+      }
+
+      if (ch === '$') {
+         const tag = matchDollarTag(sql, i)
+         if (tag !== null) {
+            const closeIndex = sql.indexOf(tag, i + tag.length)
+            if (closeIndex === -1) {
+               throw new MigrationError(
+                  'M006',
+                  'cannot split migration SQL: unterminated dollar quote'
+               )
+            }
+            i = closeIndex + tag.length
+            continue
+         }
+         i++
+         continue
+      }
+
+      if (isIdentStart(ch)) {
+         const identStart = i
+         i++
+         while (i < sql.length && isIdentPart(sql[i])) {
+            i++
+         }
+         if (
+            i - identStart === 1 &&
+            (ch === 'E' || ch === 'e') &&
+            i < sql.length &&
+            sql[i] === "'"
+         ) {
+            i = skipEscapeString(sql, i)
+            continue
+         }
+         if (sql.slice(identStart, i).toUpperCase() === target) {
+            offsets.push(i)
+         }
+         continue
+      }
+
+      i++
+   }
+
+   return offsets
 }
 
 /**

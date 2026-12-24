@@ -1,3 +1,4 @@
+import { Backend } from '@quatrain/backend'
 import {
    isSqlScriptSession,
    MigrationError,
@@ -11,15 +12,19 @@ import {
    PostgresMigrationTarget,
    type PostgresMigrationSessionInterface,
    type PostgresMigrationTargetOptionsInterface,
+   type PostgresRecoverMode,
 } from './PostgresMigrationTarget'
 
 type FakeQueryHandler = (sql: string, params?: unknown[]) => Promise<QueryResult>
 
-function emptyResult(rows?: Record<string, unknown>[]): QueryResult {
+function emptyResult(
+   rows?: Record<string, unknown>[],
+   rowCount?: number
+): QueryResult {
    const actualRows = rows ?? []
    return {
       command: '',
-      rowCount: actualRows.length,
+      rowCount: rowCount ?? actualRows.length,
       oid: 0,
       fields: [],
       rows: actualRows,
@@ -29,11 +34,17 @@ function emptyResult(rows?: Record<string, unknown>[]): QueryResult {
 function createFakeAdapter(handler: FakeQueryHandler): {
    adapter: PostgresAdapter
    calls: Array<{ sql: string; params?: unknown[] }>
+   withSessionOptions: Array<{ discard?: boolean } | undefined>
 } {
    const calls: Array<{ sql: string; params?: unknown[] }> = []
+   const withSessionOptions: Array<{ discard?: boolean } | undefined> = []
    const adapter = new PostgresAdapter({ config: {} })
    jest.spyOn(adapter, 'withSession').mockImplementation(
-      async <T>(fn: (session: PostgresSessionInterface) => Promise<T>): Promise<T> => {
+      async <T>(
+         fn: (session: PostgresSessionInterface) => Promise<T>,
+         options?: { discard?: boolean }
+      ): Promise<T> => {
+         withSessionOptions.push(options)
          const fakeSession: PostgresSessionInterface = {
             async query(sql: string, params?: unknown[]): Promise<QueryResult> {
                calls.push({ sql, params })
@@ -43,7 +54,7 @@ function createFakeAdapter(handler: FakeQueryHandler): {
          return fn(fakeSession)
       }
    )
-   return { adapter, calls }
+   return { adapter, calls, withSessionOptions }
 }
 
 const noopLogger: MigrationLoggerInterface = {
@@ -125,6 +136,26 @@ describe('PostgresMigrationTarget (unit)', () => {
          }
       })
 
+      it('rejects invalid recover option (including removed existing-rows) with M006', () => {
+         const adapter = new PostgresAdapter({ config: {} })
+         for (const badRecover of ['existing-rows', 'all', '']) {
+            let caught: unknown
+            try {
+               new PostgresMigrationTarget({
+                  adapter,
+                  recover: badRecover as unknown as PostgresRecoverMode,
+               })
+            } catch (err) {
+               caught = err
+            }
+            expect(caught).toBeInstanceOf(MigrationError)
+            expect((caught as MigrationError).code).toBe('M006')
+            expect((caught as MigrationError).message).toContain(
+               'invalid recover option'
+            )
+         }
+      })
+
       it('rejects invalid lockPollIntervalMs with M006', () => {
          const adapter = new PostgresAdapter({ config: {} })
          for (const badInterval of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
@@ -143,8 +174,21 @@ describe('PostgresMigrationTarget (unit)', () => {
       })
    })
 
+   describe('session discard', () => {
+      it('always passes { discard: true } to adapter.withSession', async () => {
+         const { adapter, withSessionOptions } = createFakeAdapter(async () =>
+            emptyResult()
+         )
+         const target = new PostgresMigrationTarget({ adapter })
+
+         await target.withSession(async () => 'ok')
+
+         expect(withSessionOptions).toEqual([{ discard: true }])
+      })
+   })
+
    describe('lock and pooler detection', () => {
-      it('acquires lock with hashtext(key:schema.table), verifies pid and pg_locks, and unlocks', async () => {
+      it('acquires lock with fixed quatrain.migration:schema.table resource (ignoring key), checks pg_locks ownership, and unlocks', async () => {
          const { adapter, calls } = createFakeAdapter(async (sql) => {
             if (sql.includes('pg_try_advisory_lock')) {
                return emptyResult([{ acquired: true }])
@@ -154,6 +198,9 @@ describe('PostgresMigrationTarget (unit)', () => {
             }
             if (sql.includes('pg_locks')) {
                return emptyResult([{ count: '1' }])
+            }
+            if (sql.includes('pg_advisory_unlock')) {
+               return emptyResult([{ unlocked: true }])
             }
             return emptyResult()
          })
@@ -165,17 +212,22 @@ describe('PostgresMigrationTarget (unit)', () => {
          })
 
          await target.withSession(async (session) => {
-            await session.lock('acme.lock', 100)
-            await session.unlock('acme.lock')
+            await session.lock('custom.ignored.key', 100)
+            await session.unlock('another.ignored.key')
          })
 
          expect(calls[0].sql).toContain('pg_try_advisory_lock(hashtext($1))')
-         expect(calls[0].params).toEqual(['acme.lock:acme_mig.mig_log'])
+         expect(calls[0].params).toEqual(['quatrain.migration:acme_mig.mig_log'])
          expect(calls[1].sql).toContain('pg_backend_pid()')
          expect(calls[2].sql).toContain('pg_backend_pid()')
          expect(calls[3].sql).toContain('pg_locks')
+         expect(calls[3].sql).toContain('objsubid = 1')
+         expect(calls[3].sql).toContain(
+            '((classid::bigint << 32) | objid::bigint) = hashtext($1)::bigint'
+         )
+         expect(calls[3].params).toEqual(['quatrain.migration:acme_mig.mig_log'])
          expect(calls[4].sql).toContain('pg_advisory_unlock(hashtext($1))')
-         expect(calls[4].params).toEqual(['acme.lock:acme_mig.mig_log'])
+         expect(calls[4].params).toEqual(['quatrain.migration:acme_mig.mig_log'])
       })
 
       it('throws M008 when advisory lock cannot be acquired within timeoutMs', async () => {
@@ -206,15 +258,18 @@ describe('PostgresMigrationTarget (unit)', () => {
          })
       })
 
-      it('throws M004 when pg_backend_pid changes between separate statements (transaction pooler)', async () => {
+      it('attempts best-effort unlock and throws M004 when pg_backend_pid changes between separate statements', async () => {
          let pidCall = 0
-         const { adapter } = createFakeAdapter(async (sql) => {
+         const { adapter, calls } = createFakeAdapter(async (sql) => {
             if (sql.includes('pg_try_advisory_lock')) {
                return emptyResult([{ acquired: true }])
             }
             if (sql.includes('pg_backend_pid() AS pid')) {
                pidCall += 1
                return emptyResult([{ pid: pidCall === 1 ? 1001 : 1002 }])
+            }
+            if (sql.includes('pg_advisory_unlock')) {
+               throw new Error('unlock failed on pooler')
             }
             if (sql.includes('pg_locks')) {
                return emptyResult([{ count: '1' }])
@@ -237,10 +292,18 @@ describe('PostgresMigrationTarget (unit)', () => {
                'connection goes through a transaction pooler'
             )
          })
+
+         const unlockCall = calls.find((c) =>
+            c.sql.includes('pg_advisory_unlock(hashtext($1))')
+         )
+         expect(unlockCall).toBeDefined()
+         expect(unlockCall?.params).toEqual([
+            'quatrain.migration:public.schema_migrations',
+         ])
       })
 
-      it('throws M004 when advisory lock is not visible in pg_locks for current backend pid', async () => {
-         const { adapter } = createFakeAdapter(async (sql) => {
+      it('attempts best-effort unlock and throws M004 when only an unrelated advisory lock is held (matching lock count is 0)', async () => {
+         const { adapter, calls } = createFakeAdapter(async (sql) => {
             if (sql.includes('pg_try_advisory_lock')) {
                return emptyResult([{ acquired: true }])
             }
@@ -249,6 +312,9 @@ describe('PostgresMigrationTarget (unit)', () => {
             }
             if (sql.includes('pg_locks')) {
                return emptyResult([{ count: '0' }])
+            }
+            if (sql.includes('pg_advisory_unlock')) {
+               return emptyResult([{ unlocked: false }])
             }
             return emptyResult()
          })
@@ -266,6 +332,40 @@ describe('PostgresMigrationTarget (unit)', () => {
             expect((caught as MigrationError).code).toBe('M004')
             expect((caught as MigrationError).message).toContain(
                'connection goes through a transaction pooler'
+            )
+         })
+
+         const pgLocksCall = calls.find((c) => c.sql.includes('pg_locks'))
+         expect(pgLocksCall?.params).toEqual([
+            'quatrain.migration:public.schema_migrations',
+         ])
+         const unlockCall = calls.find((c) =>
+            c.sql.includes('pg_advisory_unlock(hashtext($1))')
+         )
+         expect(unlockCall).toBeDefined()
+      })
+
+      it('throws M015 when pg_advisory_unlock returns false', async () => {
+         const { adapter } = createFakeAdapter(async (sql) => {
+            if (sql.includes('pg_advisory_unlock')) {
+               return emptyResult([{ unlocked: false }])
+            }
+            return emptyResult()
+         })
+
+         const target = new PostgresMigrationTarget({ adapter })
+
+         await target.withSession(async (session) => {
+            let caught: unknown
+            try {
+               await session.unlock('ignored')
+            } catch (err) {
+               caught = err
+            }
+            expect(caught).toBeInstanceOf(MigrationError)
+            expect((caught as MigrationError).code).toBe('M015')
+            expect((caught as MigrationError).message).toContain(
+               'advisory lock was not held at unlock'
             )
          })
       })
@@ -301,7 +401,100 @@ describe('PostgresMigrationTarget (unit)', () => {
       })
    })
 
-   describe('runScript, applyAndRecord, and dryRun', () => {
+   describe('transaction control refusal', () => {
+      it('rejects every forbidden transaction control statement in runScript before executing anything', async () => {
+         const forbidden = [
+            'BEGIN',
+            '/* c */ -- l\n  start transaction',
+            'COMMIT',
+            'end',
+            'ROLLBACK',
+            'ABORT',
+            'SAVEPOINT sp1',
+            'RELEASE SAVEPOINT sp1',
+            'PREPARE /* c */ TRANSACTION \'tx1\'',
+            'COMMIT PREPARED \'tx1\'',
+            'ROLLBACK PREPARED \'tx1\'',
+         ]
+
+         for (const stmt of forbidden) {
+            const { adapter, calls } = createFakeAdapter(async (sql) => {
+               if (sql.startsWith('INSERT INTO') || sql.startsWith('UPDATE ')) {
+                  return emptyResult([], 1)
+               }
+               return emptyResult()
+            })
+            const target = new PostgresMigrationTarget({ adapter })
+            const mig = makeSqlMigration(`SELECT 1; ${stmt}; SELECT 2;`)
+
+            await target.withSession(async (session) => {
+               let caught: unknown
+               try {
+                  await session.applyAndRecord(mig, {
+                     dryRun: false,
+                     context: makeContext(session, adapter),
+                  })
+               } catch (err) {
+                  caught = err
+               }
+               expect(caught).toBeInstanceOf(MigrationError)
+               expect((caught as MigrationError).code).toBe('M006')
+               expect((caught as MigrationError).message).toContain(
+                  'transaction control statement not allowed in a migration'
+               )
+            })
+
+            expect(calls.map((c) => c.sql)).toEqual(['BEGIN', 'ROLLBACK'])
+         }
+      })
+
+      it('allows PREPARE statements that are not PREPARE TRANSACTION', async () => {
+         const { adapter, calls } = createFakeAdapter(async (sql) => {
+            if (sql.startsWith('INSERT INTO')) {
+               return emptyResult([], 1)
+            }
+            return emptyResult()
+         })
+         const target = new PostgresMigrationTarget({ adapter })
+         const mig = makeSqlMigration('PREPARE my_plan (int) AS SELECT $1;')
+
+         await target.withSession(async (session) => {
+            await session.applyAndRecord(mig, {
+               dryRun: false,
+               context: makeContext(session, adapter),
+            })
+         })
+
+         expect(calls.map((c) => c.sql)).toContain(
+            'PREPARE my_plan (int) AS SELECT $1'
+         )
+      })
+
+      it('rejects transaction control statements passed to session.query before reaching pgSession', async () => {
+         const { adapter, calls } = createFakeAdapter(async () => emptyResult())
+         const target = new PostgresMigrationTarget({ adapter })
+
+         await target.withSession(async (session) => {
+            for (const badSql of ['COMMIT', 'SELECT 1; ROLLBACK', '/* c */ BEGIN']) {
+               let caught: unknown
+               try {
+                  await session.query(badSql)
+               } catch (err) {
+                  caught = err
+               }
+               expect(caught).toBeInstanceOf(MigrationError)
+               expect((caught as MigrationError).code).toBe('M006')
+               expect((caught as MigrationError).message).toContain(
+                  'transaction control statement not allowed in a migration'
+               )
+            }
+         })
+
+         expect(calls).toHaveLength(0)
+      })
+   })
+
+   describe('runScript, applyAndRecord, failure path, and dryRun', () => {
       it('throws M006 when runScript is called outside applyAndRecord or dryRun', async () => {
          const { adapter } = createFakeAdapter(async () => emptyResult())
          const target = new PostgresMigrationTarget({ adapter })
@@ -323,7 +516,12 @@ describe('PostgresMigrationTarget (unit)', () => {
       })
 
       it('accepts any migration kind whose up method works', async () => {
-         const { adapter, calls } = createFakeAdapter(async () => emptyResult())
+         const { adapter, calls } = createFakeAdapter(async (sql) => {
+            if (sql.startsWith('INSERT INTO')) {
+               return emptyResult([], 1)
+            }
+            return emptyResult()
+         })
          const target = new PostgresMigrationTarget({ adapter })
          const customMig: MigrationInterface = {
             version: '20261224000001',
@@ -404,6 +602,111 @@ describe('PostgresMigrationTarget (unit)', () => {
          expect(calls.map((c) => c.sql)).not.toContain('COMMIT')
       })
 
+      it('marks session unusable after failed ROLLBACK, throws original error with no replay, and rejects later calls with M014', async () => {
+         const originalErr = Object.assign(new Error('already exists'), {
+            code: '42P07',
+         })
+         const { adapter, calls } = createFakeAdapter(async (sql) => {
+            if (sql.includes('CREATE TABLE')) {
+               throw originalErr
+            }
+            if (sql === 'ROLLBACK') {
+               throw new Error('rollback failed')
+            }
+            return emptyResult()
+         })
+
+         const target = new PostgresMigrationTarget({
+            adapter,
+            recover: 'existing-objects',
+         })
+         const mig = makeSqlMigration('CREATE TABLE acme_widgets (id int);')
+
+         await target.withSession(async (session) => {
+            let caught: unknown
+            try {
+               await session.applyAndRecord(mig, {
+                  dryRun: false,
+                  context: makeContext(session, adapter),
+               })
+            } catch (err) {
+               caught = err
+            }
+            expect(caught).toBe(originalErr)
+
+            // No replay happened
+            expect(calls.filter((c) => c.sql === 'BEGIN')).toHaveLength(1)
+            expect(calls.some((c) => c.sql.startsWith('SAVEPOINT'))).toBe(false)
+
+            // Every later call throws M014
+            for (const op of [
+               () => session.query('SELECT 1'),
+               () => session.applied(),
+               () => session.ensureTracking(),
+               () => session.unlock('k'),
+               () =>
+                  session.applyAndRecord(mig, {
+                     dryRun: false,
+                     context: makeContext(session, adapter),
+                  }),
+            ]) {
+               let laterErr: unknown
+               try {
+                  await op()
+               } catch (err) {
+                  laterErr = err
+               }
+               expect(laterErr).toBeInstanceOf(MigrationError)
+               expect((laterErr as MigrationError).code).toBe('M014')
+               expect((laterErr as MigrationError).message).toContain(
+                  'migration session is unusable after a failed rollback'
+               )
+            }
+         })
+      })
+
+      it('does not replay when first failure SQLSTATE is not recoverable (including removed 42P16)', async () => {
+         const err42P16 = Object.assign(new Error('invalid table definition'), {
+            code: '42P16',
+         })
+         const { adapter, calls } = createFakeAdapter(async (sql) => {
+            if (sql.includes('ALTER TABLE')) {
+               throw err42P16
+            }
+            return emptyResult()
+         })
+
+         const target = new PostgresMigrationTarget({
+            adapter,
+            recover: 'existing-objects',
+         })
+         let upCalls = 0
+         const mig = makeSqlMigration('ALTER TABLE acme ADD PRIMARY KEY (id);', {
+            async up(context: MigrationContextInterface): Promise<void> {
+               upCalls += 1
+               if (!isSqlScriptSession(context.session)) {
+                  throw new Error('no script session')
+               }
+               await context.session.runScript(
+                  'ALTER TABLE acme ADD PRIMARY KEY (id);'
+               )
+            },
+         })
+
+         await target.withSession(async (session) => {
+            await expect(
+               session.applyAndRecord(mig, {
+                  dryRun: false,
+                  context: makeContext(session, adapter),
+               })
+            ).rejects.toBe(err42P16)
+         })
+
+         expect(upCalls).toBe(1)
+         expect(calls.filter((c) => c.sql === 'BEGIN')).toHaveLength(1)
+         expect(calls.some((c) => c.sql.startsWith('SAVEPOINT'))).toBe(false)
+      })
+
       it('never replays a code migration even when recover is enabled and error is a recoverable SQLSTATE', async () => {
          const existingTableErr = Object.assign(
             new Error('relation already exists'),
@@ -457,36 +760,139 @@ describe('PostgresMigrationTarget (unit)', () => {
          expect(calls.some((c) => c.sql.startsWith('SAVEPOINT'))).toBe(false)
       })
 
-      it('runs post-migration NOTIFY hook and stores split statements on supabase profile', async () => {
-         const { adapter, calls } = createFakeAdapter(async () => emptyResult())
-         const options: PostgresMigrationTargetOptionsInterface = {
-            adapter,
-            profile: 'supabase',
-         }
-         const target = new PostgresMigrationTarget(options)
-         const mig = makeSqlMigration(
-            'CREATE TABLE acme_a (id int); CREATE TABLE acme_b (id int);'
-         )
+      it('throws M001 and rolls back when tracking INSERT or UPDATE affects other than 1 row', async () => {
+         const { adapter, calls } = createFakeAdapter(async (sql) => {
+            if (sql.startsWith('INSERT INTO')) {
+               return emptyResult([], 0)
+            }
+            return emptyResult()
+         })
+         const target = new PostgresMigrationTarget({ adapter })
+         const mig = makeSqlMigration('SELECT 1;')
 
          await target.withSession(async (session) => {
+            let caught: unknown
+            try {
+               await session.applyAndRecord(mig, {
+                  dryRun: false,
+                  context: makeContext(session, adapter),
+               })
+            } catch (err) {
+               caught = err
+            }
+            expect(caught).toBeInstanceOf(MigrationError)
+            expect((caught as MigrationError).code).toBe('M001')
+            expect((caught as MigrationError).message).toContain(
+               'tracking write affected 0 rows'
+            )
+         })
+
+         expect(calls.map((c) => c.sql)).toContain('ROLLBACK')
+         expect(calls.map((c) => c.sql)).not.toContain('COMMIT')
+      })
+
+      it('stores empty statements array by default on supabase profile and redacts PASSWORD literals when storeStatements is true', async () => {
+         // Default (storeStatements omitted -> false)
+         const defaultFake = createFakeAdapter(async (sql) => {
+            if (sql.startsWith('INSERT INTO')) {
+               return emptyResult([], 1)
+            }
+            return emptyResult()
+         })
+         const defaultTarget = new PostgresMigrationTarget({
+            adapter: defaultFake.adapter,
+            profile: 'supabase',
+         })
+         const mig = makeSqlMigration(
+            "CREATE ROLE acme_r PASSWORD 'secret-1'; ALTER ROLE acme_r encrypted   password 'secret-2'; CREATE TABLE acme_b (id int);"
+         )
+
+         await defaultTarget.withSession(async (session) => {
             await session.applyAndRecord(mig, {
                dryRun: false,
-               context: makeContext(session, adapter),
+               context: makeContext(session, defaultFake.adapter),
             })
          })
 
-         const insertCall = calls.find((c) => c.sql.startsWith('INSERT INTO'))
-         expect(insertCall).toBeDefined()
-         expect(insertCall?.sql).toContain('"supabase_migrations"."schema_migrations"')
-         expect(insertCall?.sql).toContain('statements')
-         expect(insertCall?.params?.[1]).toEqual([
-            'CREATE TABLE acme_a (id int)',
+         const defaultInsert = defaultFake.calls.find((c) =>
+            c.sql.startsWith('INSERT INTO')
+         )
+         expect(defaultInsert).toBeDefined()
+         expect(defaultInsert?.sql).toContain(
+            '"supabase_migrations"."schema_migrations"'
+         )
+         expect(defaultInsert?.params?.[1]).toEqual([])
+         expect(defaultFake.calls[defaultFake.calls.length - 1].sql).toBe(
+            "NOTIFY pgrst, 'reload schema'"
+         )
+
+         // storeStatements: true
+         const storeFake = createFakeAdapter(async (sql) => {
+            if (sql.startsWith('INSERT INTO')) {
+               return emptyResult([], 1)
+            }
+            return emptyResult()
+         })
+         const storeOptions: PostgresMigrationTargetOptionsInterface = {
+            adapter: storeFake.adapter,
+            profile: 'supabase',
+            storeStatements: true,
+         }
+         const storeTarget = new PostgresMigrationTarget(storeOptions)
+
+         await storeTarget.withSession(async (session) => {
+            await session.applyAndRecord(mig, {
+               dryRun: false,
+               context: makeContext(session, storeFake.adapter),
+            })
+         })
+
+         const storeInsert = storeFake.calls.find((c) =>
+            c.sql.startsWith('INSERT INTO')
+         )
+         expect(storeInsert?.params?.[1]).toEqual([
+            "CREATE ROLE acme_r PASSWORD '[redacted]'",
+            "ALTER ROLE acme_r encrypted   password '[redacted]'",
             'CREATE TABLE acme_b (id int)',
          ])
-         expect(calls[calls.length - 1].sql).toBe("NOTIFY pgrst, 'reload schema'")
       })
 
-      it('executes dryRun inside BEGIN/ROLLBACK only when supportsDryRun is true', async () => {
+      it('logs post-commit NOTIFY failure with Backend.warn and does not throw', async () => {
+         const { adapter } = createFakeAdapter(async (sql) => {
+            if (sql.startsWith('INSERT INTO')) {
+               return emptyResult([], 1)
+            }
+            if (sql.startsWith('NOTIFY ')) {
+               throw Object.assign(new Error('notify failed'), { code: '42501' })
+            }
+            return emptyResult()
+         })
+         const warnSpy = jest
+            .spyOn(Backend, 'warn')
+            .mockImplementation(() => undefined)
+
+         try {
+            const target = new PostgresMigrationTarget({
+               adapter,
+               profile: 'supabase',
+            })
+            const mig = makeSqlMigration('SELECT 1;')
+
+            await target.withSession(async (session) => {
+               const report = await session.applyAndRecord(mig, {
+                  dryRun: false,
+                  context: makeContext(session, adapter),
+               })
+               expect(report.recovered).toEqual([])
+            })
+
+            expect(warnSpy).toHaveBeenCalledTimes(1)
+         } finally {
+            warnSpy.mockRestore()
+         }
+      })
+
+      it('executes dryRun inside BEGIN/ROLLBACK only when supportsDryRun is true and transactional is not false', async () => {
          const { adapter, calls } = createFakeAdapter(async () => emptyResult())
          const target = new PostgresMigrationTarget({ adapter })
 
@@ -532,8 +938,25 @@ describe('PostgresMigrationTarget (unit)', () => {
                'ROLLBACK',
             ])
 
-            const nonDryCode: MigrationInterface = {
+            const nonTxDry: MigrationInterface = {
                version: '20261224000003',
+               name: 'notx_dry',
+               kind: 'sql',
+               checksum: 'b'.repeat(64),
+               transactional: false,
+               supportsDryRun: true,
+               async up(): Promise<void> {
+                  throw new Error('should not be called for non-transactional dryRun')
+               },
+            }
+            await session.dryRun(nonTxDry, {
+               dryRun: true,
+               context: makeContext(session, adapter, true),
+            })
+            expect(calls).toHaveLength(4)
+
+            const nonDryCode: MigrationInterface = {
+               version: '20261224000004',
                name: 'code_nodry',
                kind: 'code',
                checksum: 'c'.repeat(64),

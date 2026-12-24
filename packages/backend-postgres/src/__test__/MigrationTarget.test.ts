@@ -7,6 +7,7 @@ import {
    isSqlScriptSession,
    Migration,
    migrationChecksum,
+   MigrationError,
    MigrationRunner,
    type MigrationInterface,
    type MigrationLoaderInterface,
@@ -221,7 +222,7 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
       expect(m001?.message).toContain('at statement 2')
    })
 
-   test('skips unique violation 23505 only when recover is existing-rows', async () => {
+   test('does not skip unique violation 23505 under existing-objects', async () => {
       await adapter.rawQuery(
          `CREATE TABLE "${objectSchema}"."widgets" (id int PRIMARY KEY, name text)`
       )
@@ -239,7 +240,6 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
 
       const runner = new MigrationRunner()
 
-      // existing-objects must NOT skip 23505
       const objectsTarget = new PostgresMigrationTarget({
          adapter,
          tracking: { schema: trackingSchema },
@@ -253,29 +253,10 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
       expect(m001?.message).toContain('23505')
       expect(m001?.message).toContain('at statement 1')
 
-      // existing-rows skips 23505 and inserts the remaining row
-      const rowsTarget = new PostgresMigrationTarget({
-         adapter,
-         tracking: { schema: trackingSchema },
-         recover: 'existing-rows',
-      })
-      Migration.addTarget(rowsTarget, 'primary', true)
-      const recovered = await runner.run({ directory: tempDir })
-      expect(recovered.exitCode).toBe(0)
-      expect(recovered.applied).toEqual(['20261224000001'])
-      expect(
-         recovered.findings.some(
-            (f) =>
-               f.code === 'M005' &&
-               f.level === 'info' &&
-               f.message === 'statement 1 skipped (23505)'
-         )
-      ).toBe(true)
-
       const countRes = await adapter.rawQuery(
          `SELECT COUNT(*)::int AS count FROM "${objectSchema}"."widgets"`
       )
-      expect(countRes.rows[0].count).toBe(2)
+      expect(countRes.rows[0].count).toBe(1)
    })
 
    test('supports non-transactional CREATE INDEX CONCURRENTLY and leaves started row on failure for M013', async () => {
@@ -377,8 +358,8 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
       })
    })
 
-   test('supabase profile creates columns, preserves existing extra columns, and fills statements', async () => {
-      // 1. Fresh schema with supabase profile
+   test('supabase profile creates columns, preserves existing extra columns, defaults statements to empty, and redacts passwords when storeStatements is true', async () => {
+      // 1. Fresh schema with supabase profile (default storeStatements: false)
       const freshTarget = new PostgresMigrationTarget({
          adapter,
          profile: 'supabase',
@@ -403,13 +384,45 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
          `SELECT version, statements, name, kind, status, duration_ms, recovered FROM "${trackingSchema}"."schema_migrations" WHERE version = $1`,
          ['20261224000001']
       )
-      expect(freshRow.rows[0].statements).toEqual([
-         `CREATE TABLE "${objectSchema}"."widgets" (id int PRIMARY KEY)`,
-         `INSERT INTO "${objectSchema}"."widgets" (id) VALUES (1)`,
-      ])
+      expect(freshRow.rows[0].statements).toEqual([])
       expect(freshRow.rows[0].status).toBe('done')
 
-      // 2. Existing supabase-style table with extra custom column
+      // 2. With storeStatements: true, statements are stored and passwords redacted
+      const roleName = `acme_s_${randomBytes(3).toString('hex')}`
+      try {
+         const storingTarget = new PostgresMigrationTarget({
+            adapter,
+            profile: 'supabase',
+            tracking: { schema: trackingSchema },
+            storeStatements: true,
+         })
+         Migration.addTarget(storingTarget, 'primary', true)
+
+         await fs.writeFile(
+            path.join(tempDir, '20261224000002_supa_store.sql'),
+            [
+               `CREATE ROLE "${roleName}" PASSWORD 'S3cr3t-acme-pw';`,
+               `ALTER ROLE "${roleName}" ENCRYPTED PASSWORD 'S3cr3t-acme-pw-2';`,
+            ].join('\n')
+         )
+
+         const storeReport = await runner.run({ directory: tempDir })
+         expect(storeReport.exitCode).toBe(0)
+         expect(storeReport.applied).toEqual(['20261224000002'])
+
+         const storedRow = await adapter.rawQuery(
+            `SELECT statements FROM "${trackingSchema}"."schema_migrations" WHERE version = $1`,
+            ['20261224000002']
+         )
+         expect(storedRow.rows[0].statements).toEqual([
+            `CREATE ROLE "${roleName}" PASSWORD '[redacted]'`,
+            `ALTER ROLE "${roleName}" ENCRYPTED PASSWORD '[redacted]'`,
+         ])
+      } finally {
+         await adapter.rawQuery(`DROP ROLE IF EXISTS "${roleName}"`)
+      }
+
+      // 3. Existing supabase-style table with extra custom column
       const existingSchema = randomSchema('supa')
       try {
          await adapter.rawQuery(`CREATE SCHEMA "${existingSchema}"`)
@@ -585,5 +598,324 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
          `SELECT label FROM "${objectSchema}"."code_widgets" WHERE id = 1`
       )
       expect(res.rows[0].label).toBe('acme-code')
+   })
+
+   test('discards the session connection so a subsequent session acquires the lock immediately even when unlock fails', async () => {
+      const target = new PostgresMigrationTarget({
+         adapter,
+         tracking: { schema: trackingSchema },
+         lockPollIntervalMs: 10,
+      })
+      const realWithSession = target.withSession.bind(target)
+      jest.spyOn(target, 'withSession').mockImplementationOnce(
+         async <T>(
+            fn: (session: PostgresMigrationSessionInterface) => Promise<T>
+         ): Promise<T> => {
+            return realWithSession(async (session) => {
+               jest.spyOn(session, 'unlock').mockRejectedValueOnce(
+                  new Error('forced unlock failure')
+               )
+               return fn(session)
+            })
+         }
+      )
+
+      Migration.addTarget(target, 'primary', true)
+      await fs.writeFile(
+         path.join(tempDir, '20261224000001_discard_lock.sql'),
+         `SELECT 1;`
+      )
+
+      const runner = new MigrationRunner()
+      const first = await runner.run({ directory: tempDir })
+      expect(first.exitCode).toBe(0)
+      expect(first.findings.some((f) => f.code === 'M015')).toBe(true)
+
+      await target.withSession(async (session) => {
+         await session.lock('ignored', 500)
+         await session.unlock('ignored')
+      })
+   })
+
+   test('verifies advisory lock ownership for both positive and negative hashtext resources', async () => {
+      let positiveSchema: string | undefined
+      let negativeSchema: string | undefined
+
+      for (let i = 0; i < 100 && (!positiveSchema || !negativeSchema); i++) {
+         const candidate = `hash_chk_${i}`
+         const res = await adapter.rawQuery('SELECT hashtext($1) AS h', [
+            `quatrain.migration:${candidate}.schema_migrations`,
+         ])
+         const hash = Number(res.rows[0].h)
+         if (hash > 0 && !positiveSchema) {
+            positiveSchema = candidate
+         } else if (hash < 0 && !negativeSchema) {
+            negativeSchema = candidate
+         }
+      }
+
+      expect(positiveSchema).toBeDefined()
+      expect(negativeSchema).toBeDefined()
+
+      for (const schema of [positiveSchema!, negativeSchema!]) {
+         const target = new PostgresMigrationTarget({
+            adapter,
+            tracking: { schema },
+         })
+         await target.withSession(async (session) => {
+            await session.lock('ignored', 1000)
+            await session.unlock('ignored')
+         })
+      }
+   })
+
+   test('rejects script with COMMIT in the middle before executing any statement and leaves no row', async () => {
+      await adapter.rawQuery(
+         `CREATE TABLE "${objectSchema}"."widgets" (id int PRIMARY KEY)`
+      )
+      const target = new PostgresMigrationTarget({
+         adapter,
+         tracking: { schema: trackingSchema },
+      })
+      Migration.addTarget(target, 'primary', true)
+
+      await fs.writeFile(
+         path.join(tempDir, '20261224000001_mid_commit.sql'),
+         [
+            `INSERT INTO "${objectSchema}"."widgets" (id) VALUES (1);`,
+            `COMMIT;`,
+            `INSERT INTO "${objectSchema}"."widgets" (id) VALUES (2);`,
+         ].join('\n')
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+      expect(report.exitCode).toBe(1)
+      expect(report.applied).toEqual([])
+
+      const countRes = await adapter.rawQuery(
+         `SELECT COUNT(*)::int AS count FROM "${objectSchema}"."widgets"`
+      )
+      expect(countRes.rows[0].count).toBe(0)
+   })
+
+   test('rejects dryRun of a code migration calling query(COMMIT) and persists nothing', async () => {
+      await adapter.rawQuery(
+         `CREATE TABLE "${objectSchema}"."widgets" (id int PRIMARY KEY)`
+      )
+      const target = new PostgresMigrationTarget({
+         adapter,
+         tracking: { schema: trackingSchema },
+      })
+
+      await target.withSession(async (session) => {
+         let caught: unknown
+         try {
+            await session.dryRun(
+               {
+                  version: '20261224000001',
+                  name: 'code_commit_dry',
+                  kind: 'code',
+                  checksum: 'e'.repeat(64),
+                  transactional: true,
+                  supportsDryRun: true,
+                  async up(context): Promise<void> {
+                     const pgSession =
+                        context.session as PostgresMigrationSessionInterface
+                     await pgSession.query(
+                        `INSERT INTO "${objectSchema}"."widgets" (id) VALUES (1)`
+                     )
+                     await pgSession.query('COMMIT')
+                  },
+               },
+               {
+                  dryRun: true,
+                  context: {
+                     session,
+                     backend: adapter,
+                     logger: {
+                        debug() {},
+                        info() {},
+                        warn() {},
+                        error() {},
+                     },
+                     dryRun: true,
+                  },
+               }
+            )
+         } catch (err) {
+            caught = err
+         }
+         expect(caught).toBeInstanceOf(MigrationError)
+         expect((caught as MigrationError).code).toBe('M006')
+      })
+
+      const countRes = await adapter.rawQuery(
+         `SELECT COUNT(*)::int AS count FROM "${objectSchema}"."widgets"`
+      )
+      expect(countRes.rows[0].count).toBe(0)
+   })
+
+   test('does not replay a transactional SQL migration on a non-recoverable SQLSTATE (sequence nextval side effect)', async () => {
+      await adapter.rawQuery(
+         `CREATE SEQUENCE "${objectSchema}"."replay_check_seq"`
+      )
+      const target = new PostgresMigrationTarget({
+         adapter,
+         tracking: { schema: trackingSchema },
+         recover: 'existing-objects',
+      })
+      Migration.addTarget(target, 'primary', true)
+
+      await fs.writeFile(
+         path.join(tempDir, '20261224000001_no_replay.sql'),
+         [
+            `SELECT nextval('"${objectSchema}"."replay_check_seq"');`,
+            `SELECT * FROMM "${objectSchema}"."nonexistent";`,
+         ].join('\n')
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+      expect(report.exitCode).toBe(1)
+
+      const seqRes = await adapter.rawQuery(
+         `SELECT last_value::int AS val FROM "${objectSchema}"."replay_check_seq"`
+      )
+      expect(seqRes.rows[0].val).toBe(1)
+   })
+
+   test('rolls back transactional migration when tracking table BEFORE INSERT trigger returns NULL (rowCount 0)', async () => {
+      const target = new PostgresMigrationTarget({
+         adapter,
+         tracking: { schema: trackingSchema },
+      })
+
+      await target.withSession(async (session) => {
+         await session.ensureTracking()
+      })
+
+      await adapter.rawQuery(`
+         CREATE OR REPLACE FUNCTION "${trackingSchema}"."skip_insert"()
+         RETURNS trigger AS $$
+         BEGIN
+            RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql
+      `)
+      await adapter.rawQuery(`
+         CREATE TRIGGER trg_skip_insert
+         BEFORE INSERT ON "${trackingSchema}"."schema_migrations"
+         FOR EACH ROW EXECUTE FUNCTION "${trackingSchema}"."skip_insert"()
+      `)
+
+      Migration.addTarget(target, 'primary', true)
+      await fs.writeFile(
+         path.join(tempDir, '20261224000001_trigger_skip.sql'),
+         `CREATE TABLE "${objectSchema}"."should_rollback" (id int PRIMARY KEY);`
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+      expect(report.exitCode).toBe(1)
+      expect(report.applied).toEqual([])
+
+      const tableCheck = await adapter.rawQuery(
+         `SELECT to_regclass($1) AS rel`,
+         [`"${objectSchema}"."should_rollback"`]
+      )
+      expect(tableCheck.rows[0].rel).toBeNull()
+   })
+
+   test('never leaks secrets from real pg error message, detail, or where/internalQuery', async () => {
+      const secretPw = 'S3cr3t-acme-pw'
+      await adapter.rawQuery(
+         `CREATE TABLE "${objectSchema}"."secrets" (val text UNIQUE NOT NULL)`
+      )
+      await adapter.rawQuery(
+         `INSERT INTO "${objectSchema}"."secrets" (val) VALUES ($1)`,
+         [secretPw]
+      )
+
+      const scenarios: Array<{ name: string; sql: string }> = [
+         {
+            name: 'message',
+            sql: `SELECT '${secretPw}'::int;`,
+         },
+         {
+            name: 'detail',
+            sql: `INSERT INTO "${objectSchema}"."secrets" (val) VALUES ('${secretPw}');`,
+         },
+         {
+            name: 'where_internal_query',
+            sql: `DO $$ BEGIN EXECUTE 'SELECT 1 / 0 -- ${secretPw}'; END; $$;`,
+         },
+      ]
+
+      const capturedLogs: string[] = []
+      const capture = (...args: unknown[]): void => {
+         capturedLogs.push(args.map((a) => String(a)).join(' '))
+      }
+
+      const spies = [
+         jest.spyOn(Migration, 'debug').mockImplementation(capture),
+         jest.spyOn(Migration, 'info').mockImplementation(capture),
+         jest.spyOn(Migration, 'warn').mockImplementation(capture),
+         jest.spyOn(Migration, 'error').mockImplementation(capture),
+         jest.spyOn(Backend, 'debug').mockImplementation(capture),
+         jest.spyOn(Backend, 'info').mockImplementation(capture),
+         jest.spyOn(Backend, 'warn').mockImplementation(capture),
+         jest.spyOn(Backend, 'error').mockImplementation(capture),
+      ]
+
+      try {
+         const target = new PostgresMigrationTarget({
+            adapter,
+            tracking: { schema: trackingSchema },
+            recover: 'existing-objects',
+         })
+         Migration.addTarget(target, 'primary', true)
+         const runner = new MigrationRunner()
+
+         for (const scenario of scenarios) {
+            const subDir = await fs.mkdtemp(
+               path.join(os.tmpdir(), `quatrain-pg-sec-${scenario.name}-`)
+            )
+            try {
+               await fs.writeFile(
+                  path.join(subDir, `20261224000001_${scenario.name}.sql`),
+                  scenario.sql
+               )
+               capturedLogs.length = 0
+               const report = await runner.run({ directory: subDir })
+               expect(report.exitCode).toBe(1)
+               expect(report.findings.some((f) => f.code === 'M001')).toBe(true)
+
+               for (const finding of report.findings) {
+                  expect(finding.message).not.toContain(secretPw)
+               }
+               for (const line of capturedLogs) {
+                  expect(line).not.toContain(secretPw)
+               }
+               const trackingRows = await adapter.rawQuery(
+                  `SELECT recovered FROM "${trackingSchema}"."schema_migrations"`
+               )
+               for (const row of trackingRows.rows) {
+                  const entries: string[] = Array.isArray(row.recovered)
+                     ? row.recovered
+                     : []
+                  for (const entry of entries) {
+                     expect(entry).not.toContain(secretPw)
+                  }
+               }
+            } finally {
+               await fs.rm(subDir, { recursive: true, force: true })
+            }
+         }
+      } finally {
+         for (const spy of spies) {
+            spy.mockRestore()
+         }
+      }
    })
 })

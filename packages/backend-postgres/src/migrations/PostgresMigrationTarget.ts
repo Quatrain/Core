@@ -1,4 +1,6 @@
+import { Backend } from '@quatrain/backend'
 import {
+   describeError,
    MigrationError,
    type AppliedMigrationInterface,
    type ApplyOptionsInterface,
@@ -15,20 +17,24 @@ import {
    type PostgresTrackingProfileInterface,
    type PostgresTrackingProfileName,
 } from './profiles'
-import { splitSqlStatements } from './splitSqlStatements'
+import {
+   isTransactionControlStatement,
+   splitSqlStatements,
+} from './splitSqlStatements'
 
 const SQL_IDENTIFIER = /^[a-z_][a-z0-9_]{0,62}$/
 const DEFAULT_LOCK_POLL_INTERVAL_MS = 250
 const UNDEFINED_TABLE_CODE = '42P01'
-const UNIQUE_VIOLATION_CODE = '23505'
 const EXISTING_OBJECT_CODES = new Set<string>([
    '42P07',
    '42701',
    '42710',
    '42P06',
    '42723',
-   '42P16',
 ])
+
+const PASSWORD_LITERAL_PATTERN =
+   /\b((?:ENCRYPTED\s+)?PASSWORD\s+)(?:[Ee]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?\$\2\$)/gi
 
 const sleepMs = (ms: number): Promise<void> =>
    new Promise((resolve) => setTimeout(resolve, ms))
@@ -45,7 +51,7 @@ interface ActiveScriptStateInterface {
 /**
  * Recovery mode controlling which PostgreSQL SQLSTATE errors may be skipped during statement replay.
  */
-export type PostgresRecoverMode = 'none' | 'existing-objects' | 'existing-rows'
+export type PostgresRecoverMode = 'none' | 'existing-objects'
 
 /**
  * Configuration options for {@link PostgresMigrationTarget}.
@@ -57,10 +63,16 @@ export interface PostgresMigrationTargetOptionsInterface {
    profile?: PostgresTrackingProfileName
    /** Optional override for the tracking schema and/or table name. */
    tracking?: { schema?: string; table?: string }
-   /** Recovery strategy for pre-existing objects or rows. Defaults to `'none'`. */
+   /** Recovery strategy for pre-existing objects. Defaults to `'none'`. */
    recover?: PostgresRecoverMode
    /** Polling interval in milliseconds while waiting for the advisory lock. Defaults to `250`. */
    lockPollIntervalMs?: number
+   /**
+    * Whether to store split SQL statements in the tracking table's `statements` column
+    * (applicable to profiles that have one, such as `'supabase'`). Defaults to `false`.
+    * When `true`, string literals after `PASSWORD` / `ENCRYPTED PASSWORD` are replaced with `'[redacted]'`.
+    */
+   storeStatements?: boolean
 }
 
 /**
@@ -101,6 +113,21 @@ function readRowValue(row: unknown, key: string): unknown {
    return Reflect.get(row, key)
 }
 
+function redactStatementPasswords(statement: string): string {
+   return statement.replace(PASSWORD_LITERAL_PATTERN, "$1'[redacted]'")
+}
+
+function assertNoTransactionControl(statements: readonly string[]): void {
+   for (const statement of statements) {
+      if (isTransactionControlStatement(statement)) {
+         throw new MigrationError(
+            'M006',
+            'transaction control statement not allowed in a migration'
+         )
+      }
+   }
+}
+
 /**
  * PostgreSQL implementation of `MigrationTargetInterface` built on {@link PostgresAdapter.withSession}.
  * Supports advisory locking with transaction-pooler detection, configurable tracking profiles,
@@ -116,6 +143,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
    private readonly _table: string
    private readonly _recover: PostgresRecoverMode
    private readonly _lockPollIntervalMs: number
+   private readonly _storeStatements: boolean
 
    /**
     * Creates a new PostgreSQL migration target.
@@ -135,6 +163,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
       const recover = options.recover ?? 'none'
       const lockPollIntervalMs =
          options.lockPollIntervalMs ?? DEFAULT_LOCK_POLL_INTERVAL_MS
+      const storeStatements = options.storeStatements ?? false
 
       if (typeof schema !== 'string' || !SQL_IDENTIFIER.test(schema)) {
          throw new MigrationError('M006', 'invalid tracking.schema identifier')
@@ -142,11 +171,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
       if (typeof table !== 'string' || !SQL_IDENTIFIER.test(table)) {
          throw new MigrationError('M006', 'invalid tracking.table identifier')
       }
-      if (
-         recover !== 'none' &&
-         recover !== 'existing-objects' &&
-         recover !== 'existing-rows'
-      ) {
+      if (recover !== 'none' && recover !== 'existing-objects') {
          throw new MigrationError('M006', 'invalid recover option')
       }
       if (
@@ -156,6 +181,9 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
       ) {
          throw new MigrationError('M006', 'invalid lockPollIntervalMs option')
       }
+      if (typeof storeStatements !== 'boolean') {
+         throw new MigrationError('M006', 'invalid storeStatements option')
+      }
 
       this.backend = options.adapter
       this._profile = profile
@@ -163,10 +191,11 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
       this._table = table
       this._recover = recover
       this._lockPollIntervalMs = lockPollIntervalMs
+      this._storeStatements = storeStatements
    }
 
    /**
-    * Opens a dedicated PostgreSQL migration session, executes `fn`, and releases the connection.
+    * Opens a dedicated PostgreSQL migration session, executes `fn`, and discards the connection.
     *
     * @param fn - Callback receiving the opened PostgreSQL migration session.
     * @returns Value returned by `fn`.
@@ -174,26 +203,31 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
    async withSession<T>(
       fn: (session: PostgresMigrationSessionInterface) => Promise<T>
    ): Promise<T> {
-      return this.backend.withSession(async (pgSession) => {
-         const migrationSession = this._createSession(pgSession)
-         return fn(migrationSession)
-      })
-   }
-
-   private _isRecoverable(sqlState: string): boolean {
-      if (this._recover === 'none') {
-         return false
-      }
-      if (EXISTING_OBJECT_CODES.has(sqlState)) {
-         return true
-      }
-      return (
-         this._recover === 'existing-rows' && sqlState === UNIQUE_VIOLATION_CODE
+      return this.backend.withSession(
+         async (pgSession) => {
+            const migrationSession = this._createSession(pgSession)
+            return fn(migrationSession)
+         },
+         { discard: true }
       )
    }
 
-   private _lockResource(key: string): string {
-      return `${key}:${this._schema}.${this._table}`
+   private _isRecoverable(sqlState: string): boolean {
+      return (
+         this._recover === 'existing-objects' &&
+         EXISTING_OBJECT_CODES.has(sqlState)
+      )
+   }
+
+   private _lockResource(): string {
+      return `quatrain.migration:${this._schema}.${this._table}`
+   }
+
+   private _prepareStoredStatements(statements: readonly string[]): string[] {
+      if (!this._storeStatements) {
+         return []
+      }
+      return statements.map(redactStatementPasswords)
    }
 
    private _createSession(
@@ -205,6 +239,38 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
       const profile = this._profile
       const self = this
       let activeScriptState: ActiveScriptStateInterface | undefined
+      let unusable = false
+
+      const assertUsable = (): void => {
+         if (unusable) {
+            throw new MigrationError(
+               'M014',
+               'migration session is unusable after a failed rollback'
+            )
+         }
+      }
+
+      const assertOneRowAffected = (res: QueryResult): void => {
+         const affected = res.rowCount ?? 0
+         if (affected !== 1) {
+            throw new MigrationError(
+               'M001',
+               `tracking write affected ${affected} rows`
+            )
+         }
+      }
+
+      const releaseLockBestEffort = async (
+         lockResource: string
+      ): Promise<void> => {
+         try {
+            await pgSession.query('SELECT pg_advisory_unlock(hashtext($1))', [
+               lockResource,
+            ])
+         } catch {
+            // Ignore unlock error while failing with M004
+         }
+      }
 
       const insertRecord = async (
          migration: MigrationInterface,
@@ -214,11 +280,12 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
          statements: string[]
       ): Promise<void> => {
          if (profile.storeStatements) {
-            await pgSession.query(
+            const stored = self._prepareStoredStatements(statements)
+            const res = await pgSession.query(
                `INSERT INTO ${qFullTable} ("version", "statements", "name", "kind", "checksum", "status", "duration_ms", "recovered") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
                [
                   migration.version,
-                  statements,
+                  stored,
                   migration.name,
                   migration.kind,
                   migration.checksum,
@@ -227,8 +294,9 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
                   recovered,
                ]
             )
+            assertOneRowAffected(res)
          } else {
-            await pgSession.query(
+            const res = await pgSession.query(
                `INSERT INTO ${qFullTable} ("version", "name", "kind", "checksum", "status", "duration_ms", "recovered") VALUES ($1, $2, $3, $4, $5, $6, $7)`,
                [
                   migration.version,
@@ -240,6 +308,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
                   recovered,
                ]
             )
+            assertOneRowAffected(res)
          }
       }
 
@@ -250,30 +319,43 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
          statements: string[]
       ): Promise<void> => {
          if (profile.storeStatements) {
-            await pgSession.query(
+            const stored = self._prepareStoredStatements(statements)
+            const res = await pgSession.query(
                `UPDATE ${qFullTable} SET "status" = $1, "duration_ms" = $2, "recovered" = $3, "statements" = $4 WHERE "version" = $5`,
-               ['done', durationMs, recovered, statements, version]
+               ['done', durationMs, recovered, stored, version]
             )
+            assertOneRowAffected(res)
          } else {
-            await pgSession.query(
+            const res = await pgSession.query(
                `UPDATE ${qFullTable} SET "status" = $1, "duration_ms" = $2, "recovered" = $3 WHERE "version" = $4`,
                ['done', durationMs, recovered, version]
             )
+            assertOneRowAffected(res)
          }
       }
 
       const runPostMigrationHook = async (): Promise<void> => {
          if (profile.postMigrationSql) {
-            await pgSession.query(profile.postMigrationSql)
+            try {
+               await pgSession.query(profile.postMigrationSql)
+            } catch (err) {
+               Backend.warn(
+                  `[PGA] Post-migration hook failed: ${describeError(err)}`
+               )
+            }
          }
       }
 
       const session: PostgresMigrationSessionInterface = {
          async query(sql: string, params?: unknown[]): Promise<QueryResult> {
+            assertUsable()
+            const parts = splitSqlStatements(sql)
+            assertNoTransactionControl(parts)
             return pgSession.query(sql, params)
          },
 
          async runScript(sql: string): Promise<void> {
+            assertUsable()
             const state = activeScriptState
             if (!state) {
                throw new MigrationError(
@@ -282,6 +364,8 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
                )
             }
             const statements = splitSqlStatements(sql)
+            assertNoTransactionControl(statements)
+
             for (const statement of statements) {
                state.statementCount += 1
                const index = state.statementCount
@@ -327,8 +411,9 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
             }
          },
 
-         async lock(key: string, timeoutMs: number): Promise<void> {
-            const lockResource = self._lockResource(key)
+         async lock(_key: string, timeoutMs: number): Promise<void> {
+            assertUsable()
+            const lockResource = self._lockResource()
             const deadline = Date.now() + timeoutMs
 
             while (true) {
@@ -366,6 +451,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
                readRowValue(pid2Res.rows[0], 'pid') ??
                readRowValue(pid2Res.rows[0], 'pg_backend_pid')
             if (pid1 === undefined || pid1 === null || pid1 !== pid2) {
+               await releaseLockBestEffort(lockResource)
                throw new MigrationError(
                   'M004',
                   'connection goes through a transaction pooler: session lock impossible, use a direct connection'
@@ -373,14 +459,16 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
             }
 
             const lockRes = await pgSession.query(
-               "SELECT count(*) AS count FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted"
+               "SELECT count(*) AS count FROM pg_locks WHERE locktype = 'advisory' AND granted AND pid = pg_backend_pid() AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = hashtext($1)::bigint",
+               [lockResource]
             )
             const rawCount = readRowValue(lockRes.rows[0], 'count')
             const lockCount =
                typeof rawCount === 'number'
                   ? rawCount
                   : Number.parseInt(String(rawCount ?? '0'), 10)
-            if (Number.isNaN(lockCount) || lockCount < 1) {
+            if (Number.isNaN(lockCount) || lockCount !== 1) {
+               await releaseLockBestEffort(lockResource)
                throw new MigrationError(
                   'M004',
                   'connection goes through a transaction pooler: session lock impossible, use a direct connection'
@@ -388,15 +476,27 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
             }
          },
 
-         async unlock(key: string): Promise<void> {
-            const lockResource = self._lockResource(key)
-            await pgSession.query(
-               'SELECT pg_advisory_unlock(hashtext($1))',
+         async unlock(_key: string): Promise<void> {
+            assertUsable()
+            const lockResource = self._lockResource()
+            const res = await pgSession.query(
+               'SELECT pg_advisory_unlock(hashtext($1)) AS unlocked',
                [lockResource]
             )
+            const firstRow: unknown = res.rows[0]
+            const unlocked =
+               readRowValue(firstRow, 'unlocked') === true ||
+               readRowValue(firstRow, 'pg_advisory_unlock') === true
+            if (!unlocked) {
+               throw new MigrationError(
+                  'M015',
+                  'advisory lock was not held at unlock'
+               )
+            }
          },
 
          async ensureTracking(): Promise<void> {
+            assertUsable()
             await pgSession.query(`CREATE SCHEMA IF NOT EXISTS ${qSchema}`)
             const createDefs = profile.createColumns
                .map((col) => `"${col.name}" ${col.definition}`)
@@ -412,6 +512,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
          },
 
          async applied(): Promise<AppliedMigrationInterface[]> {
+            assertUsable()
             try {
                const res = await pgSession.query(
                   `SELECT "version", "name", "kind", "checksum", "applied_at", "status" FROM ${qFullTable} ORDER BY "version" ASC`
@@ -455,6 +556,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
             migration: MigrationInterface,
             options: ApplyOptionsInterface
          ): Promise<ApplyReportInterface> {
+            assertUsable()
             const startedAt = Date.now()
 
             if (migration.transactional === false) {
@@ -512,15 +614,21 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
                await runPostMigrationHook()
                return { durationMs, recovered: [] }
             } catch (err) {
+               let rollbackFailed = false
                try {
                   await pgSession.query('ROLLBACK')
                } catch {
-                  // Preserve original error
+                  rollbackFailed = true
+                  unusable = true
                }
+               const sqlState = getSqlState(err)
                if (
+                  rollbackFailed ||
                   !upFailed ||
                   self._recover === 'none' ||
-                  migration.kind !== 'sql'
+                  migration.kind !== 'sql' ||
+                  !sqlState ||
+                  !self._isRecoverable(sqlState)
                ) {
                   throw err
                }
@@ -555,7 +663,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
                try {
                   await pgSession.query('ROLLBACK')
                } catch {
-                  // Preserve original error
+                  unusable = true
                }
                throw replayErr
             }
@@ -565,8 +673,12 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
             migration: MigrationInterface,
             options: ApplyOptionsInterface
          ): Promise<ApplyReportInterface> {
+            assertUsable()
             const startedAt = Date.now()
-            if (migration.supportsDryRun !== true) {
+            if (
+               migration.supportsDryRun !== true ||
+               migration.transactional === false
+            ) {
                return {
                   durationMs: Date.now() - startedAt,
                   recovered: [],
@@ -594,6 +706,7 @@ export class PostgresMigrationTarget implements MigrationTargetInterface {
                try {
                   await pgSession.query('ROLLBACK')
                } catch (rollbackErr) {
+                  unusable = true
                   if (!upFailed) {
                      throw rollbackErr
                   }

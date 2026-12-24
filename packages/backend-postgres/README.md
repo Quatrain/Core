@@ -83,7 +83,7 @@ See the [How-To Guide](HOWTO.md#row-isolation).
 
 ## Migration target
 
-`PostgresMigrationTarget` implements `MigrationTargetInterface` from `@quatrain/backend-migrations` on top of `adapter.withSession(...)`:
+`PostgresMigrationTarget` implements `MigrationTargetInterface` from `@quatrain/backend-migrations` on top of `adapter.withSession(..., { discard: true })`:
 
 ```typescript
 import { Migration, MigrationRunner } from '@quatrain/backend-migrations'
@@ -93,18 +93,20 @@ const adapter = new PostgresAdapter({ config: { connectionString: '...' } })
 const target = new PostgresMigrationTarget({
    adapter,
    profile: 'default', // or 'supabase'
-   recover: 'none', // 'none' | 'existing-objects' | 'existing-rows'
+   recover: 'none', // 'none' | 'existing-objects'
+   storeStatements: false, // supabase profile only
 })
 
 Migration.addTarget(target, 'primary')
 const report = await new MigrationRunner().run({ directory: './migrations' })
 ```
 
+- **Discarded session connections**: `PostgresMigrationTarget.withSession` always passes `{ discard: true }` to `PostgresAdapter.withSession`, so the underlying PostgreSQL client is destroyed on release (whether the run succeeds or fails) and no session-level state (advisory locks, `SET` parameters, temp tables) can survive a run.
 - **Tracking profiles**:
   - `default` uses `public.schema_migrations` (`version`, `name`, `kind`, `checksum`, `status`, `applied_at`, `duration_ms`, `recovered`).
-  - `supabase` uses `supabase_migrations.schema_migrations`, preserves existing columns, adds only missing ones, stores split SQL statements in `statements`, and emits `NOTIFY pgrst, 'reload schema'` after each committed migration.
+  - `supabase` uses `supabase_migrations.schema_migrations`, preserves existing columns, adds only missing ones, writes an empty `statements` array by default (`storeStatements: false`), and emits `NOTIFY pgrst, 'reload schema'` after each committed migration (post-commit `NOTIFY` failures are logged as warnings and do not fail the migration). When `storeStatements: true`, split SQL statements are stored with literals after `PASSWORD` / `ENCRYPTED PASSWORD` replaced by `'[redacted]'`.
   - Override the schema or table with `tracking: { schema, table }` (validated lowercase SQL identifiers).
-- **Advisory lock & pooler detection**: acquires `pg_try_advisory_lock(hashtext(key + ':' + schema + '.' + table))` on the pinned session and verifies that `pg_backend_pid()` stays stable and the lock is visible in `pg_locks`. Connections routed through a transaction pooler fail with `M004` (exit code 2); use a direct connection for migrations.
+- **Advisory lock & pooler detection**: the lock follows the tracking table using the fixed resource `'quatrain.migration:' + schema + '.' + table` (ignoring the runner's `key` argument). After acquiring `pg_try_advisory_lock(hashtext($1))`, the target verifies that `pg_backend_pid()` stays stable across queries and that the exact advisory lock is visible in `pg_locks` (`objsubid = 1` and `((classid::bigint << 32) | objid::bigint) = hashtext($1)::bigint`). Connections routed through a transaction pooler attempt a best-effort unlock and fail with `M004` (exit code 2); use a direct connection for migrations. `unlock` checks the boolean return value of `pg_advisory_unlock` and throws `M015` if the lock was not held.
 - **SQL and code migrations**: every migration runs through `up(context)`. `PostgresMigrationSessionInterface` implements both `SqlScriptSessionInterface` (`runScript(sql)`) and `query(sql, params)`. A SQL loader passes the raw script to the target from `up(context)`:
   ```typescript
   import { isSqlScriptSession, type MigrationContextInterface } from '@quatrain/backend-migrations'
@@ -116,13 +118,12 @@ const report = await new MigrationRunner().run({ directory: './migrations' })
      await context.session.runScript(sql)
   }
   ```
-  The target splits the script with `splitSqlStatements` and executes statements in the active mode (`normal`, `recovery`, or `autocommit`). Code migrations can use `(context.session as PostgresMigrationSessionInterface).query` directly. Transactional migrations wrap execution and tracking in one transaction; non-transactional migrations (e.g. `CREATE INDEX CONCURRENTLY`) record `started` before running and update to `done` on completion.
-- **Recovery modes**: when `recover` is `'existing-objects'` (or `'existing-rows'` to also skip `23505`), a failed transactional SQL migration (`kind === 'sql'`) replays once statement by statement using savepoints and records `statement <n> skipped (<SQLSTATE>)` without ever logging statement text. Code migrations are never replayed.
+  The target splits the script with a PostgreSQL-aware lexer (`splitSqlStatements`) and executes statements in the active mode (`normal`, `recovery`, or `autocommit`). Code migrations can use `(context.session as PostgresMigrationSessionInterface).query` directly. Transaction control statements (`BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`) are refused with `M006` before any statement runs in both `runScript` and `session.query`. Transactional migrations wrap execution and tracking in one transaction; non-transactional migrations (e.g. `CREATE INDEX CONCURRENTLY`) record `started` before running, update to `done` on completion, and are skipped in `dryRun` even if `supportsDryRun` is set.
+- **Recovery mode**: when `recover` is `'existing-objects'`, a failed transactional SQL migration (`kind === 'sql'`) whose first failure SQLSTATE is one of `42P07`, `42701`, `42710`, `42P06`, or `42723` replays once statement by statement using savepoints and records `statement <n> skipped (<SQLSTATE>)` without ever logging statement text. Non-recoverable SQLSTATEs and code migrations are never replayed.
 - **Limits**: the pooler check is a best-effort probe (a pooler that happens to keep the same
-  server connection passes it); configure migrations with a direct connection anyway. The
-  `supabase` profile stores the statement text in `statements`, as the Supabase CLI does: a
-  statement carrying a secret (`CREATE ROLE ... PASSWORD`) lands in that table, so restrict access
-  to it or keep such statements out of migrations.
+  server connection passes it); configure migrations with a direct connection anyway. Even with
+  `storeStatements: true` redacting `PASSWORD` / `ENCRYPTED PASSWORD` literals, keep secrets out
+  of migration SQL or leave `storeStatements` at its default (`false`).
 
 ## Documentation
 

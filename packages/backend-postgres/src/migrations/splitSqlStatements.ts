@@ -1,99 +1,333 @@
+import { MigrationError } from '@quatrain/backend-migrations'
+
+const TRANSACTION_CONTROL_KEYWORDS = new Set<string>([
+   'BEGIN',
+   'START',
+   'COMMIT',
+   'END',
+   'ROLLBACK',
+   'ABORT',
+   'SAVEPOINT',
+   'RELEASE',
+])
+
+function isWhitespace(ch: string): boolean {
+   return (
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\n' ||
+      ch === '\r' ||
+      ch === '\f' ||
+      ch === '\v'
+   )
+}
+
+function isIdentStart(ch: string): boolean {
+   const code = ch.charCodeAt(0)
+   return (
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      code === 95 ||
+      code >= 128
+   )
+}
+
+function isIdentPart(ch: string): boolean {
+   const code = ch.charCodeAt(0)
+   return isIdentStart(ch) || (code >= 48 && code <= 57) || code === 36
+}
+
+function isDollarTagPart(ch: string): boolean {
+   const code = ch.charCodeAt(0)
+   return isIdentStart(ch) || (code >= 48 && code <= 57)
+}
+
+function matchDollarTag(sql: string, index: number): string | null {
+   if (sql[index] !== '$') {
+      return null
+   }
+   if (index + 1 < sql.length && sql[index + 1] === '$') {
+      return '$$'
+   }
+   if (index + 1 >= sql.length || !isIdentStart(sql[index + 1])) {
+      return null
+   }
+   let j = index + 2
+   while (j < sql.length && isDollarTagPart(sql[j])) {
+      j++
+   }
+   if (j < sql.length && sql[j] === '$') {
+      return sql.slice(index, j + 1)
+   }
+   return null
+}
+
+function skipEscapeString(sql: string, quoteIndex: number): number {
+   let i = quoteIndex + 1
+   while (i < sql.length) {
+      const ch = sql[i]
+      if (ch === '\\') {
+         if (i + 1 >= sql.length) {
+            throw new MigrationError(
+               'M006',
+               'cannot split migration SQL: unterminated string'
+            )
+         }
+         i += 2
+         continue
+      }
+      if (ch === "'") {
+         if (i + 1 < sql.length && sql[i + 1] === "'") {
+            i += 2
+            continue
+         }
+         return i + 1
+      }
+      i++
+   }
+   throw new MigrationError(
+      'M006',
+      'cannot split migration SQL: unterminated string'
+   )
+}
+
+function skipSingleQuotedString(sql: string, quoteIndex: number): number {
+   let i = quoteIndex + 1
+   while (i < sql.length) {
+      if (sql[i] === "'") {
+         if (i + 1 < sql.length && sql[i + 1] === "'") {
+            i += 2
+            continue
+         }
+         return i + 1
+      }
+      i++
+   }
+   throw new MigrationError(
+      'M006',
+      'cannot split migration SQL: unterminated string'
+   )
+}
+
+function skipDoubleQuotedIdentifier(sql: string, quoteIndex: number): number {
+   let i = quoteIndex + 1
+   while (i < sql.length) {
+      if (sql[i] === '"') {
+         if (i + 1 < sql.length && sql[i + 1] === '"') {
+            i += 2
+            continue
+         }
+         return i + 1
+      }
+      i++
+   }
+   throw new MigrationError(
+      'M006',
+      'cannot split migration SQL: unterminated identifier'
+   )
+}
+
+function skipBlockComment(sql: string, startIndex: number): number {
+   let depth = 1
+   let i = startIndex + 2
+   while (i < sql.length) {
+      if (sql[i] === '/' && i + 1 < sql.length && sql[i + 1] === '*') {
+         depth += 1
+         i += 2
+         continue
+      }
+      if (sql[i] === '*' && i + 1 < sql.length && sql[i + 1] === '/') {
+         depth -= 1
+         i += 2
+         if (depth === 0) {
+            return i
+         }
+         continue
+      }
+      i++
+   }
+   throw new MigrationError(
+      'M006',
+      'cannot split migration SQL: unterminated comment'
+   )
+}
+
+function skipLeadingTrivia(sql: string, start: number): number {
+   let i = start
+   while (i < sql.length) {
+      if (isWhitespace(sql[i])) {
+         i++
+         continue
+      }
+      if (sql[i] === '-' && i + 1 < sql.length && sql[i + 1] === '-') {
+         i += 2
+         while (i < sql.length && sql[i] !== '\n') {
+            i++
+         }
+         if (i < sql.length && sql[i] === '\n') {
+            i++
+         }
+         continue
+      }
+      if (sql[i] === '/' && i + 1 < sql.length && sql[i + 1] === '*') {
+         i = skipBlockComment(sql, i)
+         continue
+      }
+      break
+   }
+   return i
+}
+
+function readKeyword(
+   sql: string,
+   start: number
+): { word: string; next: number } | null {
+   if (start >= sql.length || !isIdentStart(sql[start])) {
+      return null
+   }
+   let i = start + 1
+   while (i < sql.length && isIdentPart(sql[i])) {
+      i++
+   }
+   return { word: sql.slice(start, i).toUpperCase(), next: i }
+}
+
 /**
- * Splits a SQL script into individual executable statements,
- * taking into account dollar-quoted blocks (`$$...$$` or `$tag$...$tag$`),
- * string literals (`'...'`), line comments (`-- ...`), and block comments (`/* ... *\/`).
+ * Splits a PostgreSQL SQL script into individual executable statements using a PostgreSQL-aware
+ * lexer. Handles standard single-quoted strings (`''`, literal `\`), `E'...'` escape strings
+ * (`\'`, `\\`), double-quoted identifiers (`""`), line comments (`--`), nested block comments
+ * (`/* ... *\/`), and dollar-quoted strings (`$$`/`$tag$`). Comments-only fragments are dropped
+ * and statement text is preserved trimmed.
  *
  * @param sql - Raw SQL script text.
  * @returns Ordered list of trimmed non-empty SQL statements.
+ * @throws {MigrationError} With code `M006` when any quoted string, identifier, comment, or dollar quote is unterminated.
  */
 export function splitSqlStatements(sql: string): string[] {
    const statements: string[] = []
-   let current = ''
-   let inSingleQuote = false
-   let inDollarQuote: string | null = null
-   let inLineComment = false
-   let inBlockComment = false
+   let stmtStart = 0
+   let hasCode = false
+   let i = 0
 
-   for (let i = 0; i < sql.length; i++) {
-      const char = sql[i]
-      const next = i + 1 < sql.length ? sql[i + 1] : ''
+   while (i < sql.length) {
+      const ch = sql[i]
 
-      // Handle line comments
-      if (!inSingleQuote && !inDollarQuote && !inBlockComment) {
-         if (char === '-' && next === '-') {
-            inLineComment = true
-         }
-      }
-      if (inLineComment) {
-         if (char === '\n') {
-            inLineComment = false
-         }
-         current += char
+      if (isWhitespace(ch)) {
+         i++
          continue
       }
 
-      // Handle block comments
-      if (!inSingleQuote && !inDollarQuote && !inLineComment) {
-         if (char === '/' && next === '*') {
-            inBlockComment = true
-         }
-      }
-      if (inBlockComment) {
-         if (char === '*' && next === '/') {
-            inBlockComment = false
-            current += '*/'
+      if (ch === '-' && i + 1 < sql.length && sql[i + 1] === '-') {
+         i += 2
+         while (i < sql.length && sql[i] !== '\n') {
             i++
-            continue
          }
-         current += char
+         if (i < sql.length && sql[i] === '\n') {
+            i++
+         }
          continue
       }
 
-      // Handle single quotes
-      if (!inDollarQuote) {
-         if (char === "'" && (i === 0 || sql[i - 1] !== '\\')) {
-            inSingleQuote = !inSingleQuote
-         }
+      if (ch === '/' && i + 1 < sql.length && sql[i + 1] === '*') {
+         i = skipBlockComment(sql, i)
+         continue
       }
 
-      // Handle dollar quotes ($tag$...$tag$)
-      if (!inSingleQuote) {
-         if (char === '$') {
-            if (inDollarQuote === null) {
-               const match = sql.slice(i).match(/^\$([a-zA-Z0-9_]*)\$/)
-               if (match) {
-                  inDollarQuote = match[0]
-                  current += inDollarQuote
-                  i += inDollarQuote.length - 1
-                  continue
-               }
-            } else {
-               if (sql.startsWith(inDollarQuote, i)) {
-                  current += inDollarQuote
-                  i += inDollarQuote.length - 1
-                  inDollarQuote = null
-                  continue
-               }
+      if (ch === ';') {
+         if (hasCode) {
+            const trimmed = sql.slice(stmtStart, i).trim()
+            if (trimmed.length > 0) {
+               statements.push(trimmed)
             }
          }
+         i++
+         stmtStart = i
+         hasCode = false
+         continue
       }
 
-      // Semicolon outside of quotes and comments marks end of statement
-      if (char === ';' && !inSingleQuote && inDollarQuote === null) {
-         const trimmed = current.trim()
-         if (trimmed.length > 0) {
-            statements.push(trimmed)
-         }
-         current = ''
-      } else {
-         current += char
+      if (ch === "'") {
+         hasCode = true
+         i = skipSingleQuotedString(sql, i)
+         continue
       }
+
+      if (ch === '"') {
+         hasCode = true
+         i = skipDoubleQuotedIdentifier(sql, i)
+         continue
+      }
+
+      if (ch === '$') {
+         hasCode = true
+         const tag = matchDollarTag(sql, i)
+         if (tag !== null) {
+            const closeIndex = sql.indexOf(tag, i + tag.length)
+            if (closeIndex === -1) {
+               throw new MigrationError(
+                  'M006',
+                  'cannot split migration SQL: unterminated dollar quote'
+               )
+            }
+            i = closeIndex + tag.length
+            continue
+         }
+         i++
+         continue
+      }
+
+      if (isIdentStart(ch)) {
+         hasCode = true
+         const identStart = i
+         i++
+         while (i < sql.length && isIdentPart(sql[i])) {
+            i++
+         }
+         if (
+            i - identStart === 1 &&
+            (ch === 'E' || ch === 'e') &&
+            i < sql.length &&
+            sql[i] === "'"
+         ) {
+            i = skipEscapeString(sql, i)
+         }
+         continue
+      }
+
+      hasCode = true
+      i++
    }
 
-   const remaining = current.trim()
-   if (remaining.length > 0) {
-      statements.push(remaining)
+   if (hasCode) {
+      const remaining = sql.slice(stmtStart).trim()
+      if (remaining.length > 0) {
+         statements.push(remaining)
+      }
    }
 
    return statements
+}
+
+/**
+ * Returns true if the given SQL statement begins with a PostgreSQL transaction control keyword
+ * (after leading whitespace and comments, case-insensitive).
+ *
+ * @param statement - Single SQL statement to inspect.
+ * @returns True when the statement is a forbidden transaction control statement.
+ */
+export function isTransactionControlStatement(statement: string): boolean {
+   const firstPos = skipLeadingTrivia(statement, 0)
+   const first = readKeyword(statement, firstPos)
+   if (!first) {
+      return false
+   }
+   if (TRANSACTION_CONTROL_KEYWORDS.has(first.word)) {
+      return true
+   }
+   if (first.word === 'PREPARE') {
+      const secondPos = skipLeadingTrivia(statement, first.next)
+      const second = readKeyword(statement, secondPos)
+      return second !== null && second.word === 'TRANSACTION'
+   }
+   return false
 }

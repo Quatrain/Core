@@ -1,3 +1,4 @@
+import { MigrationError } from '@quatrain/backend-migrations'
 import { splitSqlStatements } from './splitSqlStatements'
 
 describe('splitSqlStatements', () => {
@@ -36,6 +37,30 @@ describe('splitSqlStatements', () => {
       expect(statements[1]).toBe('SELECT 1')
    })
 
+   it('should treat backslash as literal in standard single-quoted strings', () => {
+      const sql = `SELECT 'C:\\path\\'; SELECT 2;`
+      const statements = splitSqlStatements(sql)
+      expect(statements).toEqual(["SELECT 'C:\\path\\'", 'SELECT 2'])
+   })
+
+   it('should handle E-prefixed escape strings with backslash escapes', () => {
+      const sql = `SELECT E'it\\'s; still \\\\ inside'; SELECT e'line\\n;two';`
+      const statements = splitSqlStatements(sql)
+      expect(statements).toEqual([
+         "SELECT E'it\\'s; still \\\\ inside'",
+         "SELECT e'line\\n;two'",
+      ])
+   })
+
+   it('should not split semicolons inside double-quoted identifiers with doubled quotes', () => {
+      const sql = `CREATE TABLE "acme;""tbl""" ("col;1" int); SELECT 1;`
+      const statements = splitSqlStatements(sql)
+      expect(statements).toEqual([
+         'CREATE TABLE "acme;""tbl""" ("col;1" int)',
+         'SELECT 1',
+      ])
+   })
+
    it('should not split semicolons inside dollar-quoted function blocks ($$)', () => {
       const sql = `
          CREATE OR REPLACE FUNCTION update_updated_at_column()
@@ -57,33 +82,54 @@ describe('splitSqlStatements', () => {
       expect(statements[1]).toContain('CREATE TRIGGER update_widgets_updated_at')
    })
 
-   it('should handle named dollar-quoted blocks ($func$)', () => {
+   it('should handle named dollar-quoted blocks ($func$ and $_tag1$)', () => {
       const sql = `
-         CREATE OR REPLACE FUNCTION test_func() RETURNS void AS $func$
+         CREATE OR REPLACE FUNCTION test_func() RETURNS void AS $_func1$
          BEGIN
             PERFORM 1;
             PERFORM 2;
          END;
-         $func$ LANGUAGE plpgsql;
+         $_func1$ LANGUAGE plpgsql;
       `
       const statements = splitSqlStatements(sql)
       expect(statements).toHaveLength(1)
-      expect(statements[0]).toContain('$func$')
+      expect(statements[0]).toContain('$_func1$')
       expect(statements[0]).toContain('PERFORM 1;')
    })
 
-   it('should preserve line and block comments without breaking', () => {
+   it('should not treat identifiers containing $ (a$b$c) or parameters ($1) as dollar-quote tags', () => {
+      const sql = `SELECT a$b$c FROM t WHERE x = $1; SELECT $1$2;`
+      const statements = splitSqlStatements(sql)
+      expect(statements).toEqual([
+         'SELECT a$b$c FROM t WHERE x = $1',
+         'SELECT $1$2',
+      ])
+   })
+
+   it('should handle line comments and nested block comments', () => {
       const sql = `
          -- First table comment with semicolon; inside
          CREATE TABLE orders (id int);
-         /* Multi-line
-            comment with ; inside */
+         /* outer /* nested ; comment */ still outer ; */
          CREATE TABLE items (id int);
       `
       const statements = splitSqlStatements(sql)
       expect(statements).toHaveLength(2)
       expect(statements[0]).toContain('CREATE TABLE orders')
       expect(statements[1]).toContain('CREATE TABLE items')
+   })
+
+   it('should drop comments-only fragments and preserve exact trimmed statement text', () => {
+      const sql = `
+         -- only a comment
+         ;
+         /* block only */;
+         SELECT  1   AS   one;
+         -- trailing comment only
+         /* trailing /* nested */ comment */
+      `
+      const statements = splitSqlStatements(sql)
+      expect(statements).toEqual(['SELECT  1   AS   one'])
    })
 
    it('should handle trailing statement without semicolon', () => {
@@ -98,5 +144,30 @@ describe('splitSqlStatements', () => {
       expect(splitSqlStatements('')).toEqual([])
       expect(splitSqlStatements('   \n\t  ')).toEqual([])
       expect(splitSqlStatements(';;;')).toEqual([])
+   })
+
+   it('should throw M006 on unterminated constructs', () => {
+      const cases: Array<{ sql: string; construct: string }> = [
+         { sql: "SELECT 'unterminated", construct: 'string' },
+         { sql: "SELECT E'unterminated\\'", construct: 'string' },
+         { sql: 'SELECT "unterminated', construct: 'identifier' },
+         { sql: '/* outer /* inner */ still open', construct: 'comment' },
+         { sql: 'SELECT $$unterminated', construct: 'dollar quote' },
+         { sql: 'SELECT $tag$unterminated', construct: 'dollar quote' },
+      ]
+
+      for (const { sql, construct } of cases) {
+         let caught: unknown
+         try {
+            splitSqlStatements(sql)
+         } catch (err) {
+            caught = err
+         }
+         expect(caught).toBeInstanceOf(MigrationError)
+         expect((caught as MigrationError).code).toBe('M006')
+         expect((caught as MigrationError).message).toContain(
+            `cannot split migration SQL: unterminated ${construct}`
+         )
+      }
    })
 })

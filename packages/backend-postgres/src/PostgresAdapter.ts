@@ -186,14 +186,20 @@ export class PostgresAdapter extends AbstractBackendAdapter {
     * Runs a unit of work on one dedicated PostgreSQL connection.
     * Snapshots `config.sessionSettings` before acquiring the connection, applies
     * them once for the whole session, passes a session handle to `fn`, and cleans
-    * the connection (`ROLLBACK`, `DISCARD ALL`) before returning it to the pool.
+    * the connection (`ROLLBACK`, `DISCARD ALL`) before returning it to the pool
+    * (or always destroys the connection when `options.discard` is `true`).
     *
     * @param fn - Callback receiving the pinned session handle.
+    * @param options - Optional session behavior (`discard: true` always destroys the client on release).
     * @returns A promise resolving to the callback's return value.
     * @throws {BackendError} If a session setting name is invalid, settings change mid-session,
     * the session connection fails, or the session handle is used after `fn` finishes.
     */
-   async withSession<T>(fn: (session: PostgresSessionInterface) => Promise<T>): Promise<T> {
+   async withSession<T>(
+      fn: (session: PostgresSessionInterface) => Promise<T>,
+      options?: { discard?: boolean }
+   ): Promise<T> {
+      const discard = options?.discard === true
       const snapshot = this._sessionSettings()
       const connection = await this._connect()
       let closed = false
@@ -272,16 +278,20 @@ export class PostgresAdapter extends AbstractBackendAdapter {
          return await fn(session)
       } finally {
          closed = true
-         if (!broken) {
-            try {
-               await connection.query('ROLLBACK')
-               await connection.query('DISCARD ALL')
-            } catch {
-               broken = true
-               Backend.warn('[PGA] Session connection destroyed after a failed cleanup')
+         if (discard) {
+            releaseOnce(true)
+         } else {
+            if (!broken) {
+               try {
+                  await connection.query('ROLLBACK')
+                  await connection.query('DISCARD ALL')
+               } catch {
+                  broken = true
+                  Backend.warn('[PGA] Session connection destroyed after a failed cleanup')
+               }
             }
+            releaseOnce(broken)
          }
-         releaseOnce(broken)
       }
    }
 

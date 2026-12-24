@@ -1,5 +1,6 @@
 import { discoverMigrations } from './discover'
 import { Migration } from './Migration'
+import { MigrationError } from './MigrationError'
 import { describeError, sanitizeMessage } from './sanitize'
 import type {
    AppliedMigrationInterface,
@@ -175,6 +176,14 @@ export class MigrationRunner {
                      await session.lock(lockKey, lockTimeoutMs)
                      lockedSessions.push(session)
                   } catch (err) {
+                     if (err instanceof MigrationError && err.code === 'M004') {
+                        findings.push({
+                           code: 'M004',
+                           level: 'error',
+                           message: sanitizeMessage(describeError(err)),
+                        })
+                        return { exitCode: 2, findings, planned: [], applied: [] }
+                     }
                      findings.push({
                         code: 'M008',
                         level: 'error',
@@ -389,6 +398,14 @@ export class MigrationRunner {
                         context,
                      })
                      applied.push(migration.version)
+                     for (const entry of report.recovered) {
+                        findings.push({
+                           code: 'M005',
+                           level: 'info',
+                           version: migration.version,
+                           message: sanitizeMessage(entry),
+                        })
+                     }
                      Migration.info(
                         sanitizeMessage(
                            `Migration ${migration.version} (${migration.name}) applied in ${report.durationMs}ms (recovered: ${report.recovered.length})`

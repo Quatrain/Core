@@ -1302,4 +1302,102 @@ describe('MigrationRunner', () => {
          infoSpy.mockRestore()
       }
    })
+
+   it('reports M004 with exit 2 when lock throws a MigrationError with code M004', async () => {
+      Migration.clearTargets()
+      const inner = new MemoryMigrationTarget()
+      Migration.addTarget(
+         {
+            async withSession<T>(
+               fn: (session: MigrationSessionInterface) => Promise<T>
+            ): Promise<T> {
+               return inner.withSession(async (session) =>
+                  fn({
+                     ...session,
+                     async lock(): Promise<void> {
+                        throw new MigrationError(
+                           'M004',
+                           'connection goes through a transaction pooler'
+                        )
+                     },
+                  })
+               )
+            },
+         },
+         'primary'
+      )
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_create_widgets.test'),
+         JSON.stringify({ set: { widget: 'v1' } })
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+
+      expect(report.exitCode).toBe(2)
+      expect(report.applied).toEqual([])
+      expect(report.findings).toHaveLength(1)
+      expect(report.findings[0].code).toBe('M004')
+      expect(report.findings[0].level).toBe('error')
+      expect(report.findings[0].message).toBe('MigrationError (M004)')
+   })
+
+   it('emits one M005 info finding per recovered entry returned by applyAndRecord', async () => {
+      Migration.clearTargets()
+      const inner = new MemoryMigrationTarget()
+      targets.set('primary', inner)
+      Migration.addTarget(
+         {
+            backend: inner.backend,
+            async withSession<T>(
+               fn: (session: MigrationSessionInterface) => Promise<T>
+            ): Promise<T> {
+               return inner.withSession(async (session) =>
+                  fn({
+                     ...session,
+                     async applyAndRecord(migration, opts) {
+                        const report = await session.applyAndRecord(
+                           migration,
+                           opts
+                        )
+                        return {
+                           ...report,
+                           recovered: [
+                              'statement 1 skipped (42P07)',
+                              'statement 3 skipped (42701)',
+                           ],
+                        }
+                     },
+                  })
+               )
+            },
+         },
+         'primary'
+      )
+      await fs.writeFile(
+         path.join(tempDir, '20261216000001_recover_widgets.test'),
+         JSON.stringify({ set: { widget: 'v1' } })
+      )
+
+      const runner = new MigrationRunner()
+      const report = await runner.run({ directory: tempDir })
+
+      expect(report.exitCode).toBe(0)
+      expect(report.applied).toEqual(['20261216000001'])
+      const m005 = report.findings.filter((f) => f.code === 'M005')
+      expect(m005).toEqual([
+         {
+            code: 'M005',
+            level: 'info',
+            version: '20261216000001',
+            message: 'statement 1 skipped (42P07)',
+         },
+         {
+            code: 'M005',
+            level: 'info',
+            version: '20261216000001',
+            message: 'statement 3 skipped (42701)',
+         },
+      ])
+   })
 })

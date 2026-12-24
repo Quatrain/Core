@@ -81,6 +81,49 @@ Without an owner, protected tables look empty and refuse writes. Limits to know:
 
 See the [How-To Guide](HOWTO.md#row-isolation).
 
+## Migration target
+
+`PostgresMigrationTarget` implements `MigrationTargetInterface` from `@quatrain/backend-migrations` on top of `adapter.withSession(...)`:
+
+```typescript
+import { Migration, MigrationRunner } from '@quatrain/backend-migrations'
+import { PostgresAdapter, PostgresMigrationTarget } from '@quatrain/backend-postgres'
+
+const adapter = new PostgresAdapter({ config: { connectionString: '...' } })
+const target = new PostgresMigrationTarget({
+   adapter,
+   profile: 'default', // or 'supabase'
+   recover: 'none', // 'none' | 'existing-objects' | 'existing-rows'
+})
+
+Migration.addTarget(target, 'primary')
+const report = await new MigrationRunner().run({ directory: './migrations' })
+```
+
+- **Tracking profiles**:
+  - `default` uses `public.schema_migrations` (`version`, `name`, `kind`, `checksum`, `status`, `applied_at`, `duration_ms`, `recovered`).
+  - `supabase` uses `supabase_migrations.schema_migrations`, preserves existing columns, adds only missing ones, stores split SQL statements in `statements`, and emits `NOTIFY pgrst, 'reload schema'` after each committed migration.
+  - Override the schema or table with `tracking: { schema, table }` (validated lowercase SQL identifiers).
+- **Advisory lock & pooler detection**: acquires `pg_try_advisory_lock(hashtext(key + ':' + schema + '.' + table))` on the pinned session and verifies that `pg_backend_pid()` stays stable and the lock is visible in `pg_locks`. Connections routed through a transaction pooler fail with `M004` (exit code 2); use a direct connection for migrations.
+- **SQL and code migrations**: every migration runs through `up(context)`. `PostgresMigrationSessionInterface` implements both `SqlScriptSessionInterface` (`runScript(sql)`) and `query(sql, params)`. A SQL loader passes the raw script to the target from `up(context)`:
+  ```typescript
+  import { isSqlScriptSession, type MigrationContextInterface } from '@quatrain/backend-migrations'
+
+  async function up(context: MigrationContextInterface): Promise<void> {
+     if (!isSqlScriptSession(context.session)) {
+        throw new Error('no script session')
+     }
+     await context.session.runScript(sql)
+  }
+  ```
+  The target splits the script with `splitSqlStatements` and executes statements in the active mode (`normal`, `recovery`, or `autocommit`). Code migrations can use `(context.session as PostgresMigrationSessionInterface).query` directly. Transactional migrations wrap execution and tracking in one transaction; non-transactional migrations (e.g. `CREATE INDEX CONCURRENTLY`) record `started` before running and update to `done` on completion.
+- **Recovery modes**: when `recover` is `'existing-objects'` (or `'existing-rows'` to also skip `23505`), a failed transactional SQL migration (`kind === 'sql'`) replays once statement by statement using savepoints and records `statement <n> skipped (<SQLSTATE>)` without ever logging statement text. Code migrations are never replayed.
+- **Limits**: the pooler check is a best-effort probe (a pooler that happens to keep the same
+  server connection passes it); configure migrations with a direct connection anyway. The
+  `supabase` profile stores the statement text in `statements`, as the Supabase CLI does: a
+  statement carrying a secret (`CREATE ROLE ... PASSWORD`) lands in that table, so restrict access
+  to it or keep such statements out of migrations.
+
 ## Documentation
 
 For concrete examples and usage guides, please refer to the [How-To Guide](HOWTO.md).

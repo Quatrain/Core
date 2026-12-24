@@ -43,11 +43,20 @@ export function sanitizeMessage(message: string): string {
  */
 export function describeError(error: unknown): string {
    try {
-      if (isEngineError(error)) {
-         return sanitizeMessage(error.message)
-      }
       if (!(error instanceof Error)) {
          return 'non-error value'
+      }
+
+      let statementSuffix = ''
+      if ('statementIndex' in error) {
+         const idx = (error as { statementIndex?: unknown }).statementIndex
+         if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 1) {
+            statementSuffix = ` at statement ${idx}`
+         }
+      }
+
+      if (isEngineError(error)) {
+         return `${sanitizeMessage(error.message)}${statementSuffix}`
       }
 
       let candidateName: string
@@ -77,11 +86,11 @@ export function describeError(error: unknown): string {
             typeof candidateCode === 'string' &&
             ERROR_CODE_PATTERN.test(candidateCode)
          ) {
-            return `${className} (${candidateCode})`
+            return `${className} (${candidateCode})${statementSuffix}`
          }
       }
 
-      return className
+      return `${className}${statementSuffix}`
    } catch {
       return 'unprintable error'
    }

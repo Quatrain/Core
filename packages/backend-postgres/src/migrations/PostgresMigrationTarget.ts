@@ -35,6 +35,7 @@ const EXISTING_OBJECT_CODES = new Set<string>([
    '42723',
 ])
 
+const PASSWORD_RAW_PATTERN = /password/i
 const PASSWORD_LITERAL_PATTERN =
    /\b((?:ENCRYPTED\s+)?PASSWORD\s+)(?:[Ee]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?\$\2\$)/gi
 const REDACTED_LITERAL = "'[redacted]'"
@@ -179,7 +180,28 @@ function isRedactedPasswordValid(redacted: string): boolean {
    }
 }
 
+function hasOnlyRedactedPasswords(redacted: string): boolean {
+   const regex = /password/gi
+   let match = regex.exec(redacted)
+   while (match !== null) {
+      let i = match.index + match[0].length
+      const wsStart = i
+      while (i < redacted.length && /\s/.test(redacted[i])) {
+         i++
+      }
+      if (i === wsStart || !redacted.startsWith(REDACTED_LITERAL, i)) {
+         return false
+      }
+      match = regex.exec(redacted)
+   }
+   return true
+}
+
 function redactStatementPasswords(statement: string): string {
+   if (!PASSWORD_RAW_PATTERN.test(statement)) {
+      return statement
+   }
+
    let initialOffsets: number[]
    try {
       initialOffsets = findUnquotedKeywordEndOffsets(statement, 'PASSWORD')
@@ -187,11 +209,15 @@ function redactStatementPasswords(statement: string): string {
       return REDACTED_STATEMENT
    }
    if (initialOffsets.length === 0) {
-      return statement
+      return REDACTED_STATEMENT
    }
 
    const redacted = statement.replace(PASSWORD_LITERAL_PATTERN, "$1'[redacted]'")
-   if (redacted === statement || !isRedactedPasswordValid(redacted)) {
+   if (
+      redacted === statement ||
+      !isRedactedPasswordValid(redacted) ||
+      !hasOnlyRedactedPasswords(redacted)
+   ) {
       return REDACTED_STATEMENT
    }
    return redacted

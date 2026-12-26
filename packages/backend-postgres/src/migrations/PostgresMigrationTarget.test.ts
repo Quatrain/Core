@@ -915,6 +915,8 @@ describe('PostgresMigrationTarget (unit)', () => {
                "CREATE ROLE acme_r2 PASSWORD 'a'\n'b';",
                "ALTER ROLE acme_r3 ENCRYPTED PASSWORD E'x';",
                "INSERT INTO acme_notes (body) VALUES ('password');",
+               "DO $$ BEGIN CREATE ROLE acme_x PASSWORD 'S3cr3t-acme-pw'; END $$;",
+               "DO $tag$ BEGIN CREATE ROLE acme_x PASSWORD 'S3cr3t-acme-pw'; END $tag$;",
             ].join('\n')
          )
 
@@ -936,7 +938,9 @@ describe('PostgresMigrationTarget (unit)', () => {
             '[redacted statement]',
             '[redacted statement]',
             "ALTER ROLE acme_r3 ENCRYPTED PASSWORD '[redacted]'",
-            "INSERT INTO acme_notes (body) VALUES ('password')",
+            '[redacted statement]',
+            '[redacted statement]',
+            '[redacted statement]',
          ])
       })
 

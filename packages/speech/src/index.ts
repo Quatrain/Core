@@ -1,3 +1,10 @@
+export { collectAudio, SpeechAudioError, supportsStreaming } from './audioProvider'
+export type {
+   SpeechAudioErrorCode,
+   SpeechAudioProviderInterface,
+   SpeechAudioRequestOptionsInterface,
+   SpeechAudioResultInterface,
+} from './audioProvider'
 export { BargeIn } from './BargeIn'
 export type { BargeInOptionsInterface } from './BargeIn'
 export { createLatencyTracker, withLatency } from './latency'

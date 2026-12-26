@@ -4,3 +4,10 @@ export type {
    WebSocketFactory,
    WebSocketLike,
 } from './ElevenLabsSpeechToText'
+export { ElevenLabsTextToSpeech } from './ElevenLabsTextToSpeech'
+export type {
+   ElevenLabsOutputFormat,
+   ElevenLabsTextToSpeechOptionsInterface,
+   ElevenLabsVoiceSettingsInterface,
+   FetchLike,
+} from './ElevenLabsTextToSpeech'

@@ -15,7 +15,7 @@ Model-agnostic, local-first speech synthesis for Quatrain applications.
 |---|---|---|
 | `@quatrain/speech-browser` | browser | Web Speech API (on-device, no network) |
 | `@quatrain/speech-api` | browser | any endpoint returning audio (cloud models) |
-| `@quatrain/speech-elevenlabs` | server / browser | ElevenLabs Scribe v2 Realtime streaming STT |
+| `@quatrain/speech-elevenlabs` | server / browser | ElevenLabs Scribe v2 Realtime streaming STT & server-side TTS |
 
 ## HOWTO
 
@@ -104,6 +104,49 @@ function startVoiceLoop(provider: SpeechToTextProviderInterface, speech: SpeechC
          vad.reset()
          bargeIn.reset()
       },
+   }
+}
+```
+
+## Server-side audio providers
+
+When synthesis runs on a server (for example behind an HTTP endpoint consumed by `@quatrain/speech-api`), adapters implement `SpeechAudioProviderInterface`:
+
+- **Contract** (`SpeechAudioProviderInterface`, `SpeechAudioRequestOptionsInterface`, `SpeechAudioResultInterface`, `SpeechAudioError`): accepts `text` and `SpeechOptionsInterface` plus an optional `signal?: AbortSignal`, returns `{ audio: Uint8Array; mimeType: string }`, and normalizes failures into `auth | quota | rate_limited | input | transport | aborted | provider` with fixed messages only. Empty or whitespace-only text rejects with `SpeechAudioError('input', 'text is empty')`.
+- **Streaming detection** (`supportsStreaming`): type guard checking whether a provider implements the optional `stream(text, options)` method returning `{ mimeType, chunks: AsyncIterable<Uint8Array> }`.
+- **Chunk aggregation** (`collectAudio`): concatenates an `AsyncIterable<Uint8Array>` into a single `Uint8Array`.
+- **Cancellation (`AbortSignal`)**: pass `controller.signal` in `options.signal` to abort an in-flight `synthesize()` or `stream()` request (adapters reject with `SpeechAudioError('aborted')`).
+
+```typescript
+import {
+   collectAudio,
+   supportsStreaming,
+   type SpeechAudioProviderInterface,
+   type SpeechAudioResultInterface,
+} from '@quatrain/speech'
+
+async function renderSpeech(
+   provider: SpeechAudioProviderInterface,
+   text: string,
+   timeoutMs: number,
+): Promise<SpeechAudioResultInterface> {
+   const controller = new AbortController()
+   const timer = setTimeout(() => controller.abort(), timeoutMs)
+   try {
+      if (supportsStreaming(provider)) {
+         const { mimeType, chunks } = provider.stream(text, {
+            locale: 'en-US',
+            signal: controller.signal,
+         })
+         const audio = await collectAudio(chunks)
+         return { audio, mimeType }
+      }
+      return await provider.synthesize(text, {
+         locale: 'en-US',
+         signal: controller.signal,
+      })
+   } finally {
+      clearTimeout(timer)
    }
 }
 ```

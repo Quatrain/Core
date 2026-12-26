@@ -403,6 +403,7 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
             [
                `CREATE ROLE "${roleName}" PASSWORD 'S3cr3t-acme-pw';`,
                `ALTER ROLE "${roleName}" ENCRYPTED PASSWORD 'S3cr3t-acme-pw-2';`,
+               `SELECT 1;`,
             ].join('\n')
          )
 
@@ -415,8 +416,9 @@ describe('PostgresMigrationTarget (real Postgres)', () => {
             ['20261224000002']
          )
          expect(storedRow.rows[0].statements).toEqual([
-            `CREATE ROLE "${roleName}" PASSWORD '[redacted]'`,
-            `ALTER ROLE "${roleName}" ENCRYPTED PASSWORD '[redacted]'`,
+            '[redacted statement]',
+            '[redacted statement]',
+            'SELECT 1',
          ])
       } finally {
          await adapter.rawQuery(`DROP ROLE IF EXISTS "${roleName}"`)

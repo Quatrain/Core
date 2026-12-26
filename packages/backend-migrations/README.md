@@ -40,6 +40,63 @@ if (report.exitCode !== 0) {
 }
 ```
 
+### Loaders
+
+Register the built-in SQL and code loaders before running `MigrationRunner`:
+
+```typescript
+import * as path from 'node:path'
+import {
+   CodeMigrationLoader,
+   Migration,
+   MigrationRunner,
+   SqlMigrationLoader,
+} from '@quatrain/backend-migrations'
+
+const migrationsDir = path.resolve('./migrations')
+
+Migration.addLoader(new SqlMigrationLoader())
+Migration.addLoader(new CodeMigrationLoader({ directory: migrationsDir }))
+
+const report = await new MigrationRunner().run({ directory: migrationsDir })
+```
+
+- **File naming**: `<14-digit version>_<name>.<ext>`, for example `20261216000001_create_widgets.sql`,
+  `20261216000002_index_widgets.notx.sql`, or `20261216000003_seed_widgets.mjs`. `SqlMigrationLoader`
+  accepts lowercase `.sql` files (including `.notx.sql`); `CodeMigrationLoader` accepts `.js`, `.cjs`,
+  and `.mjs` by default and always rejects `.d.ts` declaration files.
+- **No-transaction marker (SQL)**: SQL migrations run inside a transaction by default. To opt out
+  (e.g. for `CREATE INDEX CONCURRENTLY`), either use the `.notx.sql` suffix or put
+  `-- migration: no-transaction` on the first line of the file (optional UTF-8 BOM, leading/trailing
+  whitespace, and case are ignored). Both forms are equivalent.
+- **Code module shape**: A code migration exports either a default object or named exports with an
+  `up(context)` function and optional `transactional` (boolean, default `true`), `target` (string),
+  and `supportsDryRun` (boolean):
+
+```typescript
+import type { MigrationContextInterface } from '@quatrain/backend-migrations'
+
+export const transactional = true
+export const supportsDryRun = true
+
+export async function up(context: MigrationContextInterface): Promise<void> {
+   if (context.dryRun) {
+      context.logger.info('Would backfill acme widgets')
+      return
+   }
+   // apply changes using context.backend or context.session
+}
+```
+
+- **Dry-run rule**: During `dryRun: true`, code migrations execute only when `supportsDryRun` is
+  `true` (otherwise they are skipped with `M017`). SQL migrations never set `supportsDryRun` and
+  are never executed in dry-run mode.
+- **TypeScript (`.ts`) files**: `.ts` is not included in `CodeMigrationLoader`'s default extensions
+  because standard Node.js cannot dynamically `import()` raw `.ts` files without a loader. When
+  running under a TypeScript-capable runtime such as `bun` or `tsx`, opt in explicitly via
+  `new CodeMigrationLoader({ directory: migrationsDir, extensions: ['.ts', '.js', '.cjs', '.mjs'] })`
+  (`.d.ts` files remain excluded).
+
 ### Findings and exit codes
 
 Exit codes: `0` on success (including warnings and info findings), `1` on runtime or validation

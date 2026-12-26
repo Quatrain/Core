@@ -10,6 +10,6 @@ We believe in open collaboration for the development ecosystem. The AGPL ensures
 ## Commercial Services & Enterprise Usage
 
 We provide official deployment services, technical training, and certification for Quatrain Core.
-For organizations requiring a non-copyleft license (commercial license) or custom proprietary integrations, please contact the copyright holder: **Quatrain Technologies**.
+For organizations requiring a non-copyleft license (commercial license) or custom proprietary integrations, please contact the copyright holder: **Quatrain Développement SAS**.
 
-Copyright © 2024-2026 Quatrain Technologies. All Rights Reserved.
+Copyright © 2024-2026 Quatrain Développement SAS. All Rights Reserved.

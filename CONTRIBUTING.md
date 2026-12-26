@@ -10,7 +10,7 @@ As of January 1st, 2026, Quatrain Core has transitioned from the MIT License to 
 
 1. Your contributions will be licensed under the AGPL-3.0-only.
 2. You represent that you have the right to license your contribution under these terms.
-3. You acknowledge that Quatrain Technologies remains the copyright holder and may offer commercial licenses for the software to organizations requiring non-copyleft terms.
+3. You acknowledge that Quatrain Développement SAS remains the copyright holder and may offer commercial licenses for the software to organizations requiring non-copyleft terms.
 
 We chose the AGPL to ensure that improvements made to the framework—even when used as a network service—are shared back with the community. For more details, please see our [LICENSE.md](./LICENSE.md).
 
@@ -55,4 +55,4 @@ If you have questions about the license change or technical implementation, feel
 
 ---
 
-_Copyright © 2024-2026 Quatrain Technologies. All Rights Reserved._
+_Copyright © 2024-2026 Quatrain Développement SAS. All Rights Reserved._

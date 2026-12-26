@@ -16,6 +16,6 @@ We provide official deployment services, technical training, and
 certification for Quatrain Core.
 For organizations requiring a non-copyleft license (commercial license)
 or custom proprietary integrations, please contact the copyright holder:
-**Quatrain Technologies**.
+**Quatrain Développement SAS**.
 
-Copyright © 2024-2026 Quatrain Technologies. All Rights Reserved.
+Copyright © 2024-2026 Quatrain Développement SAS. All Rights Reserved.

@@ -38,7 +38,7 @@ Summary: 87 packages (16 socles, 52 adapters, 19 libraries) — 21 without tests
 | `@quatrain/auth-supabase` | adapter (auth) | yes | api, auth, backend |  |
 | `@quatrain/backend` | socle | yes | core, log, types |  |
 | `@quatrain/backend-firestore` | adapter (backend) | yes | backend, core |  |
-| `@quatrain/backend-postgres` | adapter (backend) | yes | backend, core |  |
+| `@quatrain/backend-postgres` | adapter (backend) | yes | backend, backend-migrations, core |  |
 | `@quatrain/backend-restapi` | adapter (backend) | no | api-client, backend, core, log | missing license, missing files whitelist |
 | `@quatrain/backend-restapi-recipes` | adapter (backend) | no | backend, backend-restapi | missing license, missing files whitelist |
 | `@quatrain/backend-sqlite` | adapter (backend) | yes | backend, core |  |

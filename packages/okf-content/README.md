@@ -180,18 +180,19 @@ const plan = await OkfContent.convert(fs, {
    root: { title: 'Acme knowledge', license: 'CC-BY-4.0' },
 }, { by: 'agent/converter-1', now: new Date() })
 for (const finding of plan.findings) {
-   console.log(finding.code, finding.file, finding.message)
+   OkfContent.info(finding.code, finding.file, finding.message)
 }
 await OkfContent.applyPlan(fs, plan)
 ```
 
 - **0.1 → 0.2:** `timestamp` becomes `generated: { by, at }`. Leftovers (a body `# Citations` list, a timestamp that is not a date) are reported as `C002`. A bundle that does not declare `okf_version: "0.1"` is converted from 0.1 with `from: '0.1'`.
 - **0.2 → 0.3:**
-  - path fields and link targets (including images `![alt](path)` and reference definitions `[ref]: path` on prose lines) now resolve from the file's directory. A value that only resolves from the bundle root becomes `/value`; a value that escapes the bundle is kept and reported (`C007`); a value that resolves nowhere is kept and reported (`C001`);
+  - conversions never re-serialise files: they only splice the converted values, keeping comments, quoting, formatting and custom keys byte for byte; anything that cannot be rewritten in place is left unchanged and reported;
+  - path fields and link targets (including images `![alt](path)` and reference definitions `[ref]: path` on prose lines) now resolve from the file's directory. A value that only resolves from the bundle root becomes `/value`; a value that resolves to two different existing files from the directory and from the root is kept and reported (`C012`); a value that escapes the bundle is kept and reported (`C007`); a value that resolves nowhere is kept and reported (`C001`); a path field that cannot be spliced in place (such as a flow mapping or multi-line scalar) leaves the file unchanged and is reported (`C013`);
   - concepts whose verifications are no longer current are listed (`I204`), for a person to verify again;
   - frontmatter leaves sub-directory `index.md` files (its title and description move to the parent index entry, `C003`) and `log.md` files (`C005`);
-  - the root `index.md` gets `okf_version: "0.3"`; existing `title`, `description` and `license` are kept, values passed in `root` replace them, and each one still missing is reported (`C004`). Nothing is invented.
-- Concepts changed by the conversion get a new content hash (unless `contentHash: false`).
+  - the root `index.md` gets `okf_version: "0.3"` spliced in place (or inserted when absent); existing `title`, `description` and `license` are kept, values passed in `root` replace them in place or append before the closing fence, and each one still missing is reported (`C004`). Nothing is invented.
+- Concepts changed by the conversion get a new content hash spliced in place (unless `contentHash: false`).
 - `applyPlan` refuses a plan that contains `C006` or `C010` findings without writing any file.
 - `C008` and `C009` leave the sub-directory index unchanged: merge its metadata into the parent entry by hand; `validate` reports the leftover frontmatter (`E004`) until then.
 - Converting again gives an empty plan.
@@ -207,7 +208,10 @@ await OkfContent.applyPlan(fs, plan)
 | C007 | warning | path or link escapes the bundle: fix by hand |
 | C008 | warning | parent index entry has content the converter would overwrite: move title and description by hand |
 | C009 | warning | sub-directory `index.md` has metadata the converter cannot move to the parent entry: move it by hand |
-| C010 | error | root `okf_version` could not be updated: set it to `"0.2"` by hand and convert again |
+| C010 | error | root `okf_version`, root metadata, or content hash could not be updated in place: update it by hand and convert again |
+| C011 | warning | several parent index entries point to this directory; merge them by hand |
+| C012 | warning | path or link is ambiguous between the file's directory (v0.3) and the bundle root (v0.2): choose one by hand |
+| C013 | warning | path field could not be rewritten in place: fix it by hand |
 
 ## Licence
 

@@ -18,9 +18,7 @@ import {
    type PostgresTrackingProfileName,
 } from './profiles'
 import {
-   findUnquotedKeywordEndOffsets,
    isTransactionControlStatement,
-   skipLeadingTrivia,
    splitSqlStatements,
 } from './splitSqlStatements'
 
@@ -36,9 +34,6 @@ const EXISTING_OBJECT_CODES = new Set<string>([
 ])
 
 const PASSWORD_RAW_PATTERN = /password/i
-const PASSWORD_LITERAL_PATTERN =
-   /\b((?:ENCRYPTED\s+)?PASSWORD\s+)(?:[Ee]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?\$\2\$)/gi
-const REDACTED_LITERAL = "'[redacted]'"
 const REDACTED_STATEMENT = '[redacted statement]'
 const POOLER_M004_MESSAGE =
    'connection goes through a transaction pooler: session lock impossible, use a direct connection'
@@ -79,7 +74,8 @@ export interface PostgresMigrationTargetOptionsInterface {
    /**
     * Whether to store split SQL statements in the tracking table's `statements` column
     * (applicable to profiles that have one, such as `'supabase'`). Defaults to `false`.
-    * When `true`, string literals after `PASSWORD` / `ENCRYPTED PASSWORD` are replaced with `'[redacted]'`.
+    * When `true`, any statement mentioning `'password'` (in any case, anywhere, even in a comment
+    * or a string) is stored as `'[redacted statement]'`; this over-redacts on purpose.
     */
    storeStatements?: boolean
 }
@@ -122,105 +118,11 @@ function readRowValue(row: unknown, key: string): unknown {
    return Reflect.get(row, key)
 }
 
-function startsWithStringLiteral(sql: string, index: number): boolean {
-   if (index >= sql.length) {
-      return false
-   }
-   const ch = sql[index]
-   if (ch === "'") {
-      return true
-   }
-   if (
-      (ch === 'E' ||
-         ch === 'e' ||
-         ch === 'N' ||
-         ch === 'n' ||
-         ch === 'B' ||
-         ch === 'b' ||
-         ch === 'X' ||
-         ch === 'x') &&
-      index + 1 < sql.length &&
-      sql[index + 1] === "'"
-   ) {
-      return true
-   }
-   if (
-      (ch === 'U' || ch === 'u') &&
-      index + 2 < sql.length &&
-      sql[index + 1] === '&' &&
-      sql[index + 2] === "'"
-   ) {
-      return true
-   }
-   return false
-}
-
-function isRedactedPasswordValid(redacted: string): boolean {
-   try {
-      const offsets = findUnquotedKeywordEndOffsets(redacted, 'PASSWORD')
-      for (const endOffset of offsets) {
-         let i = endOffset
-         while (i < redacted.length && /\s/.test(redacted[i])) {
-            i++
-         }
-         if (!redacted.startsWith(REDACTED_LITERAL, i)) {
-            return false
-         }
-         const afterLiteral = skipLeadingTrivia(
-            redacted,
-            i + REDACTED_LITERAL.length
-         )
-         if (startsWithStringLiteral(redacted, afterLiteral)) {
-            return false
-         }
-      }
-      return true
-   } catch {
-      return false
-   }
-}
-
-function hasOnlyRedactedPasswords(redacted: string): boolean {
-   const regex = /password/gi
-   let match = regex.exec(redacted)
-   while (match !== null) {
-      let i = match.index + match[0].length
-      const wsStart = i
-      while (i < redacted.length && /\s/.test(redacted[i])) {
-         i++
-      }
-      if (i === wsStart || !redacted.startsWith(REDACTED_LITERAL, i)) {
-         return false
-      }
-      match = regex.exec(redacted)
-   }
-   return true
-}
-
 function redactStatementPasswords(statement: string): string {
-   if (!PASSWORD_RAW_PATTERN.test(statement)) {
-      return statement
-   }
-
-   let initialOffsets: number[]
-   try {
-      initialOffsets = findUnquotedKeywordEndOffsets(statement, 'PASSWORD')
-   } catch {
+   if (PASSWORD_RAW_PATTERN.test(statement)) {
       return REDACTED_STATEMENT
    }
-   if (initialOffsets.length === 0) {
-      return REDACTED_STATEMENT
-   }
-
-   const redacted = statement.replace(PASSWORD_LITERAL_PATTERN, "$1'[redacted]'")
-   if (
-      redacted === statement ||
-      !isRedactedPasswordValid(redacted) ||
-      !hasOnlyRedactedPasswords(redacted)
-   ) {
-      return REDACTED_STATEMENT
-   }
-   return redacted
+   return statement
 }
 
 function assertNoTransactionControl(statements: readonly string[]): void {

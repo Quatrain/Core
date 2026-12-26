@@ -104,7 +104,7 @@ const report = await new MigrationRunner().run({ directory: './migrations' })
 - **Discarded session connections**: `PostgresMigrationTarget.withSession` always passes `{ discard: true }` to `PostgresAdapter.withSession`, so the underlying PostgreSQL client is destroyed on release (whether the run succeeds or fails) and no session-level state (advisory locks, `SET` parameters, temp tables) can survive a run.
 - **Tracking profiles**:
   - `default` uses `public.schema_migrations` (`version`, `name`, `kind`, `checksum`, `status`, `applied_at`, `duration_ms`, `recovered`).
-  - `supabase` uses `supabase_migrations.schema_migrations`, preserves existing columns, adds only missing ones, writes an empty `statements` array by default (`storeStatements: false`), and emits `NOTIFY pgrst, 'reload schema'` after each committed migration (post-commit `NOTIFY` failures are logged as warnings and do not fail the migration). When `storeStatements: true`, split SQL statements are stored with literals after `PASSWORD` / `ENCRYPTED PASSWORD` replaced by `'[redacted]'` (falling back to `'[redacted statement]'` if a `PASSWORD` keyword cannot be cleanly redacted).
+  - `supabase` uses `supabase_migrations.schema_migrations`, preserves existing columns, adds only missing ones, writes an empty `statements` array by default (`storeStatements: false`), and emits `NOTIFY pgrst, 'reload schema'` after each committed migration (post-commit `NOTIFY` failures are logged as warnings and do not fail the migration). When `storeStatements: true`, any statement mentioning `'password'` (in any case, anywhere, even in a comment or a string) is stored as `'[redacted statement]'`; this over-redacts on purpose.
   - Override the schema or table with `tracking: { schema, table }` (validated lowercase SQL identifiers).
 - **Advisory lock & pooler detection**: the lock follows the tracking table using the fixed resource `'quatrain.migration:' + schema + '.' + table` (ignoring the runner's `key` argument). After acquiring `pg_try_advisory_lock(hashtext($1))`, the target verifies that `pg_backend_pid()` stays stable across queries and that the exact advisory lock is visible in `pg_locks` (`objsubid = 1` and `((classid::bigint << 32) | objid::bigint) = hashtext($1)::bigint`). Connections routed through a transaction pooler attempt a best-effort unlock and fail with `M004` (exit code 2); use a direct connection for migrations. `unlock` checks the boolean return value of `pg_advisory_unlock` and throws `M015` if the lock was not held.
 - **SQL and code migrations**: every migration runs through `up(context)`. `PostgresMigrationSessionInterface` implements both `SqlScriptSessionInterface` (`runScript(sql)`) and `query(sql, params)`. A SQL loader passes the raw script to the target from `up(context)`:
@@ -122,8 +122,9 @@ const report = await new MigrationRunner().run({ directory: './migrations' })
 - **Recovery mode**: when `recover` is `'existing-objects'`, a failed transactional SQL migration (`kind === 'sql'`) whose first failure SQLSTATE is one of `42P07`, `42701`, `42710`, `42P06`, or `42723` replays once statement by statement using savepoints and records `statement <n> skipped (<SQLSTATE>)` without ever logging statement text. Non-recoverable SQLSTATEs and code migrations are never replayed.
 - **Limits**: the pooler check is a best-effort probe (a pooler that happens to keep the same
   server connection passes it); configure migrations with a direct connection anyway. Even with
-  `storeStatements: true` redacting `PASSWORD` / `ENCRYPTED PASSWORD` literals, keep secrets out
-  of migration SQL or leave `storeStatements` at its default (`false`).
+  `storeStatements: true` replacing any statement mentioning `'password'` with
+  `'[redacted statement]'`, keep secrets out of migration SQL or leave `storeStatements` at its
+  default (`false`).
 
 ## Documentation
 

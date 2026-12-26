@@ -831,7 +831,7 @@ describe('PostgresMigrationTarget (unit)', () => {
          expect(calls.map((c) => c.sql)).not.toContain('COMMIT')
       })
 
-      it('stores empty statements array by default on supabase profile and redacts PASSWORD literals when storeStatements is true', async () => {
+      it('stores empty statements array by default on supabase profile and redacts statements mentioning password when storeStatements is true', async () => {
          // Default (storeStatements omitted -> false)
          const defaultFake = createFakeAdapter(async (sql) => {
             if (sql.startsWith('INSERT INTO')) {
@@ -891,13 +891,13 @@ describe('PostgresMigrationTarget (unit)', () => {
             c.sql.startsWith('INSERT INTO')
          )
          expect(storeInsert?.params?.[1]).toEqual([
-            "CREATE ROLE acme_r PASSWORD '[redacted]'",
-            "ALTER ROLE acme_r encrypted   password '[redacted]'",
+            '[redacted statement]',
+            '[redacted statement]',
             'CREATE TABLE acme_b (id int)',
          ])
       })
 
-      it('fails closed on password redaction when storeStatements is true', async () => {
+      it('redacts any statement matching /password/i and leaves other statements unchanged when storeStatements is true', async () => {
          const fake = createFakeAdapter(async (sql) => {
             if (sql.startsWith('INSERT INTO')) {
                return emptyResult([], 1)
@@ -911,12 +911,16 @@ describe('PostgresMigrationTarget (unit)', () => {
          })
          const mig = makeSqlMigration(
             [
-               "CREATE ROLE acme_r1 PASSWORD /* c */ 'x';",
-               "CREATE ROLE acme_r2 PASSWORD 'a'\n'b';",
-               "ALTER ROLE acme_r3 ENCRYPTED PASSWORD E'x';",
+               "CREATE ROLE acme_r1 PASSWORD 'a';",
+               "CREATE ROLE acme_r2 PASSWORD /* c */ 'x';",
+               "CREATE ROLE acme_r3 PASSWORD 'a'\n'b';",
+               "ALTER ROLE acme_r4 ENCRYPTED PASSWORD E'x';",
                "INSERT INTO acme_notes (body) VALUES ('password');",
+               'SELECT /* password */ 1;',
+               "SELECT /* PASSWORD 'b'\n'secret' */ 1;",
                "DO $$ BEGIN CREATE ROLE acme_x PASSWORD 'S3cr3t-acme-pw'; END $$;",
                "DO $tag$ BEGIN CREATE ROLE acme_x PASSWORD 'S3cr3t-acme-pw'; END $tag$;",
+               'CREATE TABLE acme_plain (id int);',
             ].join('\n')
          )
 
@@ -937,10 +941,14 @@ describe('PostgresMigrationTarget (unit)', () => {
          expect(insertCall?.params?.[1]).toEqual([
             '[redacted statement]',
             '[redacted statement]',
-            "ALTER ROLE acme_r3 ENCRYPTED PASSWORD '[redacted]'",
             '[redacted statement]',
             '[redacted statement]',
             '[redacted statement]',
+            '[redacted statement]',
+            '[redacted statement]',
+            '[redacted statement]',
+            '[redacted statement]',
+            'CREATE TABLE acme_plain (id int)',
          ])
       })
 

@@ -6,8 +6,8 @@ Streaming speech-to-text adapter for [`@quatrain/speech`](../speech) backed by t
 
 - Implements `SpeechToTextProviderInterface` (`id: 'elevenlabs'`) with zero runtime dependencies beyond `@quatrain/speech`.
 - Injects WebSocket transport via `webSocketFactory`, so the same adapter works in Node/Bun servers (`ws`) and browsers (native `WebSocket`).
-- Buffers audio chunks and manual `endUtterance()` commits sent before the socket opens and flushes them in order on `open`.
-- Filters empty `partial_transcript` keepalives and normalizes provider/transport failures into `SpeechToTextError` without leaking credentials or raw server error text.
+- Buffers audio chunks and manual `endUtterance()` commits sent before the socket opens (bounded by `maxBufferedBytes`, default `1_048_576`, with backpressure via `socket.bufferedAmount` after open) and flushes them in order on `open`.
+- Filters empty `partial_transcript` keepalives and normalizes provider/transport failures into `SpeechToTextError` with fixed allow-listed messages without leaking credentials or raw server error text.
 
 ## Authentication: Server (`apiKey`) vs Browser (`token`)
 

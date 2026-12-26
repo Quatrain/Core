@@ -45,7 +45,7 @@ speech.stop() // interrupt
 - **Contract** (`SpeechToTextProviderInterface`, `SpeechToTextSessionInterface`, `SpeechToTextEventsInterface`, `SpeechToTextOptionsInterface`, `SpeechToTextError`): streams 16-bit little-endian mono PCM chunks, distinguishes interim (`onPartial`) from committed (`onFinal`) transcripts, supports `manual` or `provider` end-of-utterance detection, and normalizes errors into `auth | quota | rate_limited | input | transport | closed | provider`.
 - **Latency tracking** (`createLatencyTracker`, `withLatency`): measures `endOfSpeechToFirstPartialMs`, `endOfSpeechToFinalMs`, and `firstPartialAt` per utterance without coupling to any provider.
 - **Voice activity detection** (`EnergyVoiceActivityDetector`, `pcm16ToFloat32`, `float32ToPcm16`): pure, DOM-free RMS detector emitting `'speech-start'` and `'speech-end'` transitions, paired with clamped little-endian PCM16 conversion helpers.
-- **Barge-in** (`BargeIn`): wraps STT events and accepts local VAD `speech-start` signals to stop an active `SpeechController` once per utterance (re-armed on `onFinal`).
+- **Barge-in** (`BargeIn`): wraps STT events and accepts local VAD `speech-start` / `speech-end` signals to stop an active `SpeechController` once per utterance (re-armed on `onFinal`, `onError`, `onClose`, `onVoiceEnd()`, or `reset()`).
 
 ### Barge-in & latency example
 
@@ -87,15 +87,23 @@ function startVoiceLoop(provider: SpeechToTextProviderInterface, speech: SpeechC
 
    const session = provider.open({ locale: 'en-US', sampleRate: 16000, endOfUtterance: 'manual' }, events)
 
-   return (frame: Float32Array) => {
-      const transition = vad.process(frame)
-      if (transition === 'speech-start') {
-         bargeIn.onVoiceStart()
-      } else if (transition === 'speech-end') {
-         latency.markEndOfSpeech()
-         session.endUtterance()
-      }
-      session.sendAudio(float32ToPcm16(frame))
+   return {
+      pushFrame(frame: Float32Array): void {
+         const transition = vad.process(frame)
+         if (transition === 'speech-start') {
+            bargeIn.onVoiceStart()
+         } else if (transition === 'speech-end') {
+            bargeIn.onVoiceEnd()
+            latency.markEndOfSpeech()
+            session.endUtterance()
+         }
+         session.sendAudio(float32ToPcm16(frame))
+      },
+      close(): void {
+         session.close()
+         vad.reset()
+         bargeIn.reset()
+      },
    }
 }
 ```

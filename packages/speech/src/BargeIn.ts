@@ -1,5 +1,5 @@
 import type { SpeechController } from './SpeechController'
-import type { SpeechToTextEventsInterface } from './stt'
+import type { SpeechToTextError, SpeechToTextEventsInterface } from './stt'
 
 /** Options for {@link BargeIn}. */
 export interface BargeInOptionsInterface {
@@ -10,7 +10,8 @@ export interface BargeInOptionsInterface {
 /**
  * Interrupts active {@link SpeechController} playback as soon as the user starts speaking,
  * either via local VAD (`onVoiceStart`) or the first non-empty partial transcript (`attach`).
- * Triggers at most once per utterance and re-arms on `onFinal`.
+ * Triggers at most once per utterance and re-arms on `onFinal`, `onError`, `onClose`,
+ * `onVoiceEnd()`, or an explicit `reset()`.
  */
 export class BargeIn {
    private triggered = false
@@ -31,7 +32,7 @@ export class BargeIn {
 
    /**
     * Wraps speech-to-text events so the first non-empty `onPartial` interrupts active playback
-    * and `onFinal` re-arms barge-in for the next utterance.
+    * and `onFinal`, `onError`, and `onClose` re-arm barge-in for the next utterance.
     *
     * @param events - Original speech-to-text event callbacks.
     * @returns Wrapped event callbacks.
@@ -49,6 +50,14 @@ export class BargeIn {
             this.triggered = false
             events.onFinal?.(text)
          },
+         onError: (error: SpeechToTextError): void => {
+            this.triggered = false
+            events.onError?.(error)
+         },
+         onClose: (): void => {
+            this.triggered = false
+            events.onClose?.()
+         },
       }
    }
 
@@ -58,6 +67,18 @@ export class BargeIn {
     */
    onVoiceStart(): void {
       this.interruptIfSpeaking()
+   }
+
+   /**
+    * Signals local voice activity end (`speech-end`) to re-arm barge-in for the next utterance.
+    */
+   onVoiceEnd(): void {
+      this.triggered = false
+   }
+
+   /** Re-arms barge-in explicitly so the next utterance can interrupt playback. */
+   reset(): void {
+      this.triggered = false
    }
 
    /** Stops playback and invokes `onBargeIn` once per utterance while the controller is speaking. */

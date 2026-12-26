@@ -71,7 +71,11 @@ export interface SpeechToTextSessionInterface {
    sendAudio(chunk: Uint8Array): void
    /** Signals the end of the current utterance when using manual commit mode. */
    endUtterance(): void
-   /** Closes the session; idempotent across repeated calls. */
+   /**
+    * Aborts and closes the session; idempotent across repeated calls.
+    * Discards any queued audio and suppresses all further events (`onReady`, `onPartial`,
+    * `onFinal`, `onError`) except a single `onClose`.
+    */
    close(): void
 }
 

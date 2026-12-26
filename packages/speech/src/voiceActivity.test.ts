@@ -65,6 +65,21 @@ describe('EnergyVoiceActivityDetector', () => {
       expect(detector.process(constantFrame(0.1))).toBe('speech-start')
       expect(detector.process(new Float32Array(0))).toBe('speech-end')
    })
+
+   it('validates threshold and frame count options at construction', () => {
+      for (const threshold of [0, -0.05, 1.01, Number.NaN, Number.POSITIVE_INFINITY]) {
+         expect(() => new EnergyVoiceActivityDetector({ threshold })).toThrow(RangeError)
+      }
+      expect(() => new EnergyVoiceActivityDetector({ threshold: 1 })).not.toThrow()
+
+      for (const minSpeechFrames of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+         expect(() => new EnergyVoiceActivityDetector({ minSpeechFrames })).toThrow(RangeError)
+      }
+
+      for (const hangoverFrames of [0, -2, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+         expect(() => new EnergyVoiceActivityDetector({ hangoverFrames })).toThrow(RangeError)
+      }
+   })
 })
 
 describe('PCM16 / Float32 conversions', () => {

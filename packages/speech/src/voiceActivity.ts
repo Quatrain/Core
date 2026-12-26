@@ -43,13 +43,26 @@ export class EnergyVoiceActivityDetector {
 
    /**
     * Creates an energy-based voice activity detector.
+    * Throws {@link RangeError} if `threshold` is outside `(0, 1]` or either frame count is not a positive integer.
     *
     * @param options - Optional threshold and frame-count tuning parameters.
     */
    constructor(options?: EnergyVoiceActivityOptionsInterface) {
-      this.threshold = options?.threshold ?? 0.02
-      this.minSpeechFrames = options?.minSpeechFrames ?? 2
-      this.hangoverFrames = options?.hangoverFrames ?? 8
+      const threshold = options?.threshold ?? 0.02
+      const minSpeechFrames = options?.minSpeechFrames ?? 2
+      const hangoverFrames = options?.hangoverFrames ?? 8
+      if (!Number.isFinite(threshold) || threshold <= 0 || threshold > 1) {
+         throw new RangeError('threshold must be a finite number in (0, 1]')
+      }
+      if (!Number.isInteger(minSpeechFrames) || minSpeechFrames <= 0) {
+         throw new RangeError('minSpeechFrames must be a positive integer')
+      }
+      if (!Number.isInteger(hangoverFrames) || hangoverFrames <= 0) {
+         throw new RangeError('hangoverFrames must be a positive integer')
+      }
+      this.threshold = threshold
+      this.minSpeechFrames = minSpeechFrames
+      this.hangoverFrames = hangoverFrames
    }
 
    /**

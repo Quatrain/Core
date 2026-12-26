@@ -12,6 +12,7 @@ interface FakeSocketInterface extends WebSocketLike {
    headers: Record<string, string>
    sent: string[]
    closeCalls: number
+   bufferedAmount?: number
 }
 
 /**
@@ -212,21 +213,22 @@ describe('ElevenLabsSpeechToText', () => {
       )
       const socket = sockets[0]
 
-      const cases: [string, SpeechToTextErrorCode][] = [
-         ['auth_error', 'auth'],
-         ['unaccepted_terms', 'auth'],
-         ['quota_exceeded', 'quota'],
-         ['rate_limited', 'rate_limited'],
-         ['throttled', 'rate_limited'],
-         ['resource_exhausted', 'rate_limited'],
-         ['queue_overflow', 'rate_limited'],
-         ['commit_throttled', 'rate_limited'],
-         ['commit_throttled_burst', 'rate_limited'],
-         ['input_error', 'input'],
-         ['chunk_size_exceeded', 'input'],
-         ['insufficient_audio_activity', 'input'],
-         ['session_time_limit_exceeded', 'provider'],
-         ['transcriber_error', 'provider'],
+      const cases: [string, SpeechToTextErrorCode, string][] = [
+         ['auth_error', 'auth', 'ElevenLabs auth_error'],
+         ['unaccepted_terms', 'auth', 'ElevenLabs unaccepted_terms'],
+         ['quota_exceeded', 'quota', 'ElevenLabs quota_exceeded'],
+         ['rate_limited', 'rate_limited', 'ElevenLabs rate_limited'],
+         ['throttled', 'rate_limited', 'ElevenLabs throttled'],
+         ['resource_exhausted', 'rate_limited', 'ElevenLabs resource_exhausted'],
+         ['queue_overflow', 'rate_limited', 'ElevenLabs queue_overflow'],
+         ['commit_throttled', 'rate_limited', 'ElevenLabs commit_throttled'],
+         ['commit_throttled_burst', 'rate_limited', 'ElevenLabs commit_throttled'],
+         ['input_error', 'input', 'ElevenLabs input_error'],
+         ['chunk_size_exceeded', 'input', 'ElevenLabs chunk_size_exceeded'],
+         ['insufficient_audio_activity', 'input', 'ElevenLabs insufficient_audio_activity'],
+         ['session_time_limit_exceeded', 'provider', 'ElevenLabs session_time_limit_exceeded'],
+         ['error', 'provider', 'ElevenLabs error'],
+         ['transcriber_error', 'provider', 'ElevenLabs transcriber_error'],
       ]
 
       const fakeSecret = 'sk_fake_secret_987654321'
@@ -241,11 +243,40 @@ describe('ElevenLabsSpeechToText', () => {
 
       expect(errors).toHaveLength(cases.length)
       for (let index = 0; index < cases.length; index++) {
-         const [messageType, expectedCode] = cases[index]
+         const [, expectedCode, expectedMessage] = cases[index]
          expect(errors[index].code).toBe(expectedCode)
-         expect(errors[index].message).toBe(`ElevenLabs ${messageType}`)
+         expect(errors[index].message).toBe(expectedMessage)
          expect(errors[index].message).not.toContain('sensitive')
          expect(errors[index].message).not.toContain(fakeSecret)
+      }
+   })
+
+   it('maps unknown error-like message_type to a fixed provider error without leaking sentinels', () => {
+      const { factory, sockets } = fakeWebSocketFactory()
+      const provider = new ElevenLabsSpeechToText({ webSocketFactory: factory, apiKey: 'sk_acme' })
+      const errors: SpeechToTextError[] = []
+
+      provider.open(
+         { sampleRate: 16000, endOfUtterance: 'manual' },
+         { onError: (error) => errors.push(error) },
+      )
+      const socket = sockets[0]
+
+      socket.onmessage?.({
+         data: JSON.stringify({
+            message_type: 'error_sk_SENTINEL',
+            error: 'sensitive server text SENTINEL',
+         }),
+      })
+
+      expect(errors).toHaveLength(1)
+      const err = errors[0]
+      expect(err.code).toBe('provider')
+      expect(err.message).toBe('ElevenLabs provider error')
+      expect(err.message).not.toContain('SENTINEL')
+      for (const key of Object.getOwnPropertyNames(err)) {
+         const value = (err as unknown as Record<string, unknown>)[key]
+         expect(String(value)).not.toContain('SENTINEL')
       }
    })
 
@@ -282,10 +313,10 @@ describe('ElevenLabsSpeechToText', () => {
 
       expect(errors).toHaveLength(2)
       expect(errors[0].code).toBe('provider')
-      expect(errors[0].message).toBe('ElevenLabs unknown_string_failure')
+      expect(errors[0].message).toBe('ElevenLabs provider error')
       expect(errors[0].message).not.toContain(fakeSecret)
       expect(errors[1].code).toBe('provider')
-      expect(errors[1].message).toBe('ElevenLabs unknown_object_failure')
+      expect(errors[1].message).toBe('ElevenLabs provider error')
       expect(errors[1].message).not.toContain(fakeSecret)
    })
 
@@ -394,5 +425,353 @@ describe('ElevenLabsSpeechToText', () => {
       session.close()
       expect(sockets[0].closeCalls).toBe(1)
       expect(closeCount).toBe(1)
+   })
+
+   it('normalizes webSocketFactory exceptions without leaking credentials and closes the session', async () => {
+      const sentinel = 'sk_factory_SENTINEL_999'
+      const eventsLog: string[] = []
+      const errors: SpeechToTextError[] = []
+      const provider = new ElevenLabsSpeechToText({
+         apiKey: 'sk_acme',
+         webSocketFactory: () => {
+            throw new Error(`dial failed with ${sentinel}`)
+         },
+      })
+
+      const session = provider.open(
+         { sampleRate: 16000, endOfUtterance: 'manual' },
+         {
+            onError: (error) => {
+               errors.push(error)
+               eventsLog.push(`error:${error.code}`)
+            },
+            onClose: () => {
+               eventsLog.push('close')
+            },
+         },
+      )
+
+      let sendError: unknown
+      try {
+         session.sendAudio(asciiBytes('foo'))
+      } catch (error) {
+         sendError = error
+      }
+      expect(sendError).toBeInstanceOf(SpeechToTextError)
+      if (sendError instanceof SpeechToTextError) {
+         expect(sendError.code).toBe('closed')
+      }
+
+      await Promise.resolve()
+
+      expect(eventsLog).toEqual(['error:transport', 'close'])
+      expect(errors).toHaveLength(1)
+      expect(errors[0].code).toBe('transport')
+      expect(errors[0].message).toBe('ElevenLabs transport failure')
+      expect('cause' in errors[0]).toBe(false)
+      for (const key of Object.getOwnPropertyNames(errors[0])) {
+         const value = (errors[0] as unknown as Record<string, unknown>)[key]
+         expect(String(value)).not.toContain(sentinel)
+      }
+
+      // Idempotent close after factory failure does not emit onClose again.
+      session.close()
+      expect(eventsLog).toEqual(['error:transport', 'close'])
+   })
+
+   it('normalizes socket.send exceptions after open, closes transport, and never leaks credentials', () => {
+      const sentinel = 'sk_send_SENTINEL_888'
+      const { factory, sockets } = fakeWebSocketFactory()
+      const eventsLog: string[] = []
+      const errors: SpeechToTextError[] = []
+      const provider = new ElevenLabsSpeechToText({ webSocketFactory: factory, apiKey: 'sk_acme' })
+
+      const session = provider.open(
+         { sampleRate: 16000, endOfUtterance: 'manual' },
+         {
+            onError: (error) => {
+               errors.push(error)
+               eventsLog.push(`error:${error.code}`)
+            },
+            onClose: () => {
+               eventsLog.push('close')
+            },
+         },
+      )
+      const socket = sockets[0]
+      socket.onopen?.()
+      socket.send = () => {
+         throw new Error(`write failed ${sentinel}`)
+      }
+
+      expect(() => session.sendAudio(asciiBytes('foo'))).not.toThrow()
+      expect(eventsLog).toEqual(['error:transport', 'close'])
+      expect(socket.closeCalls).toBe(1)
+      expect(errors).toHaveLength(1)
+      expect(errors[0].message).toBe('ElevenLabs transport failure')
+      expect('cause' in errors[0]).toBe(false)
+      for (const key of Object.getOwnPropertyNames(errors[0])) {
+         const value = (errors[0] as unknown as Record<string, unknown>)[key]
+         expect(String(value)).not.toContain(sentinel)
+      }
+
+      let closedError: unknown
+      try {
+         session.sendAudio(asciiBytes('bar'))
+      } catch (error) {
+         closedError = error
+      }
+      expect(closedError).toBeInstanceOf(SpeechToTextError)
+      if (closedError instanceof SpeechToTextError) {
+         expect(closedError.code).toBe('closed')
+      }
+   })
+
+   it('normalizes socket.send exceptions during queue flushing on the 2nd queued frame', () => {
+      const sentinel = 'sk_flush_SENTINEL_777'
+      const { factory, sockets } = fakeWebSocketFactory()
+      const eventsLog: string[] = []
+      const errors: SpeechToTextError[] = []
+      const provider = new ElevenLabsSpeechToText({ webSocketFactory: factory, apiKey: 'sk_acme' })
+
+      const session = provider.open(
+         { sampleRate: 16000, endOfUtterance: 'manual' },
+         {
+            onError: (error) => {
+               errors.push(error)
+               eventsLog.push(`error:${error.code}`)
+            },
+            onClose: () => {
+               eventsLog.push('close')
+            },
+         },
+      )
+      const socket = sockets[0]
+      let attempts = 0
+      socket.send = (data: string) => {
+         attempts += 1
+         if (attempts === 2) {
+            throw new Error(`flush failed ${sentinel}`)
+         }
+         socket.sent.push(data)
+      }
+
+      session.sendAudio(asciiBytes('one'))
+      session.sendAudio(asciiBytes('two'))
+      session.sendAudio(asciiBytes('three'))
+
+      expect(() => socket.onopen?.()).not.toThrow()
+      expect(socket.sent).toHaveLength(1)
+      expect(socket.closeCalls).toBe(1)
+      expect(eventsLog).toEqual(['error:transport', 'close'])
+      expect(errors).toHaveLength(1)
+      expect(errors[0].message).toBe('ElevenLabs transport failure')
+      for (const key of Object.getOwnPropertyNames(errors[0])) {
+         const value = (errors[0] as unknown as Record<string, unknown>)[key]
+         expect(String(value)).not.toContain(sentinel)
+      }
+
+      expect(() => session.sendAudio(asciiBytes('four'))).toThrow(SpeechToTextError)
+   })
+
+   it('swallows socket.close exceptions, marks session closed, and emits onClose once', () => {
+      const sentinel = 'sk_close_SENTINEL_666'
+      const { factory, sockets } = fakeWebSocketFactory()
+      const eventsLog: string[] = []
+      const provider = new ElevenLabsSpeechToText({ webSocketFactory: factory, apiKey: 'sk_acme' })
+
+      const session = provider.open(
+         { sampleRate: 16000, endOfUtterance: 'manual' },
+         {
+            onError: (error) => eventsLog.push(`error:${error.code}`),
+            onClose: () => eventsLog.push('close'),
+         },
+      )
+      const socket = sockets[0]
+      socket.close = () => {
+         socket.closeCalls += 1
+         throw new Error(`close failed ${sentinel}`)
+      }
+
+      expect(() => session.close()).not.toThrow()
+      expect(socket.closeCalls).toBe(1)
+      expect(eventsLog).toEqual(['close'])
+      expect(() => session.sendAudio(asciiBytes('foo'))).toThrow(SpeechToTextError)
+   })
+
+   it('discards queued audio on abort before open and ignores all late socket callbacks after close', () => {
+      const { factory, sockets } = fakeWebSocketFactory()
+      const eventsLog: string[] = []
+      const provider = new ElevenLabsSpeechToText({ webSocketFactory: factory, apiKey: 'sk_acme' })
+
+      const session = provider.open(
+         { sampleRate: 16000, endOfUtterance: 'manual' },
+         {
+            onReady: () => eventsLog.push('ready'),
+            onPartial: (text) => eventsLog.push(`partial:${text}`),
+            onFinal: (text) => eventsLog.push(`final:${text}`),
+            onError: (error) => eventsLog.push(`error:${error.code}`),
+            onClose: () => eventsLog.push('close'),
+         },
+      )
+      const socket = sockets[0]
+
+      session.sendAudio(asciiBytes('queued'))
+      session.close()
+
+      // Late callbacks after close must be completely ignored.
+      socket.onopen?.()
+      socket.onmessage?.({ data: JSON.stringify({ message_type: 'session_started' }) })
+      socket.onmessage?.({ data: JSON.stringify({ message_type: 'partial_transcript', text: 'late' }) })
+      socket.onmessage?.({ data: JSON.stringify({ message_type: 'committed_transcript', text: 'late final' }) })
+      socket.onmessage?.({ data: JSON.stringify({ message_type: 'auth_error' }) })
+      socket.onerror?.()
+      socket.onclose?.()
+
+      expect(socket.sent).toEqual([])
+      expect(eventsLog).toEqual(['close'])
+   })
+
+   it('emits no events after close when closed on an open session', () => {
+      const { factory, sockets } = fakeWebSocketFactory()
+      const eventsLog: string[] = []
+      const provider = new ElevenLabsSpeechToText({ webSocketFactory: factory, apiKey: 'sk_acme' })
+
+      const session = provider.open(
+         { sampleRate: 16000, endOfUtterance: 'manual' },
+         {
+            onReady: () => eventsLog.push('ready'),
+            onPartial: (text) => eventsLog.push(`partial:${text}`),
+            onFinal: (text) => eventsLog.push(`final:${text}`),
+            onError: (error) => eventsLog.push(`error:${error.code}`),
+            onClose: () => eventsLog.push('close'),
+         },
+      )
+      const socket = sockets[0]
+      socket.onopen?.()
+      socket.onmessage?.({ data: JSON.stringify({ message_type: 'session_started' }) })
+      session.close()
+
+      socket.onmessage?.({ data: JSON.stringify({ message_type: 'partial_transcript', text: 'after' }) })
+      socket.onmessage?.({ data: JSON.stringify({ message_type: 'committed_transcript', text: 'after final' }) })
+      socket.onerror?.()
+      socket.onclose?.()
+
+      expect(eventsLog).toEqual(['ready', 'close'])
+   })
+
+   it('isolates throwing user callbacks without corrupting adapter state', () => {
+      const { factory, sockets } = fakeWebSocketFactory()
+      const eventsLog: string[] = []
+      const provider = new ElevenLabsSpeechToText({ webSocketFactory: factory, apiKey: 'sk_acme' })
+
+      const session = provider.open(
+         { sampleRate: 16000, endOfUtterance: 'manual' },
+         {
+            onPartial: () => {
+               throw new Error('consumer UI bug')
+            },
+            onFinal: (text) => eventsLog.push(`final:${text}`),
+            onError: (error) => eventsLog.push(`error:${error.code}`),
+            onClose: () => eventsLog.push('close'),
+         },
+      )
+      const socket = sockets[0]
+      socket.onopen?.()
+
+      expect(() =>
+         socket.onmessage?.({ data: JSON.stringify({ message_type: 'partial_transcript', text: 'hi' }) }),
+      ).not.toThrow()
+      socket.onmessage?.({ data: JSON.stringify({ message_type: 'committed_transcript', text: 'hi there' }) })
+      session.sendAudio(asciiBytes('ok'))
+
+      expect(socket.sent).toHaveLength(1)
+      expect(eventsLog).toEqual(['final:hi there'])
+   })
+
+   it('validates maxBufferedBytes as a positive integer at construction', () => {
+      const { factory } = fakeWebSocketFactory()
+      const invalidValues = [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]
+
+      for (const maxBufferedBytes of invalidValues) {
+         let caught: unknown
+         try {
+            new ElevenLabsSpeechToText({ webSocketFactory: factory, apiKey: 'sk_acme', maxBufferedBytes })
+         } catch (error) {
+            caught = error
+         }
+         expect(caught).toBeInstanceOf(SpeechToTextError)
+         if (caught instanceof SpeechToTextError) {
+            expect(caught.code).toBe('input')
+         }
+      }
+   })
+
+   it('enforces maxBufferedBytes on queued audio before open and keeps the session open', () => {
+      const { factory, sockets } = fakeWebSocketFactory()
+      const provider = new ElevenLabsSpeechToText({
+         webSocketFactory: factory,
+         apiKey: 'sk_acme',
+         maxBufferedBytes: 10,
+      })
+      const session = provider.open({ sampleRate: 16000, endOfUtterance: 'manual' }, {})
+      const socket = sockets[0]
+
+      session.sendAudio(new Uint8Array(6))
+      session.sendAudio(new Uint8Array(4))
+
+      let fullError: unknown
+      try {
+         session.sendAudio(new Uint8Array(1))
+      } catch (error) {
+         fullError = error
+      }
+      expect(fullError).toBeInstanceOf(SpeechToTextError)
+      if (fullError instanceof SpeechToTextError) {
+         expect(fullError.code).toBe('rate_limited')
+         expect(fullError.message).toBe('audio buffer full')
+      }
+
+      // Session stays open: flushing on open delivers the two accepted chunks and allows new audio.
+      socket.onopen?.()
+      expect(socket.sent).toHaveLength(2)
+      session.sendAudio(new Uint8Array(4))
+      expect(socket.sent).toHaveLength(3)
+   })
+
+   it('enforces maxBufferedBytes using socket.bufferedAmount after open and allows audio once drained', () => {
+      const { factory, sockets } = fakeWebSocketFactory()
+      const provider = new ElevenLabsSpeechToText({
+         webSocketFactory: factory,
+         apiKey: 'sk_acme',
+         maxBufferedBytes: 10,
+      })
+      const session = provider.open({ sampleRate: 16000, endOfUtterance: 'manual' }, {})
+      const socket = sockets[0]
+      socket.bufferedAmount = 0
+      socket.onopen?.()
+
+      socket.bufferedAmount = 6
+      session.sendAudio(new Uint8Array(4))
+      expect(socket.sent).toHaveLength(1)
+
+      socket.bufferedAmount = 9
+      let fullError: unknown
+      try {
+         session.sendAudio(new Uint8Array(2))
+      } catch (error) {
+         fullError = error
+      }
+      expect(fullError).toBeInstanceOf(SpeechToTextError)
+      if (fullError instanceof SpeechToTextError) {
+         expect(fullError.code).toBe('rate_limited')
+         expect(fullError.message).toBe('audio buffer full')
+      }
+      expect(socket.sent).toHaveLength(1)
+
+      // Draining bufferedAmount allows sending again.
+      socket.bufferedAmount = 2
+      session.sendAudio(new Uint8Array(4))
+      expect(socket.sent).toHaveLength(2)
    })
 })

@@ -1,5 +1,6 @@
 import { BargeIn } from './BargeIn'
 import { SpeechController } from './SpeechController'
+import { SpeechToTextError } from './stt'
 import type { SpeechEndReason, SpeechSynthesizerInterface } from './types'
 
 /** Lets pending promise callbacks run. */
@@ -123,5 +124,120 @@ describe('BargeIn', () => {
 
       wrapped.onPartial?.('Interrupting')
       expect(bargeIns).toBe(1)
+   })
+
+   it('re-arms explicitly via reset() after a cancelled utterance without onFinal', async () => {
+      const { synthesizer } = controllableSynthesizer()
+      const controller = new SpeechController([synthesizer])
+      let bargeIns = 0
+      const bargeIn = new BargeIn(controller, {
+         onBargeIn: () => {
+            bargeIns += 1
+         },
+      })
+      const wrapped = bargeIn.attach({})
+
+      const firstRun = controller.speak('First sentence long enough to stay active.', { locale: 'en-US' })
+      await flush()
+      wrapped.onPartial?.('Wait')
+      expect(await firstRun).toBe('interrupted')
+      expect(bargeIns).toBe(1)
+
+      // Cancelled utterance: no onFinal arrives, caller calls reset().
+      bargeIn.reset()
+
+      const secondRun = controller.speak('Second sentence long enough to stay active.', { locale: 'en-US' })
+      await flush()
+      wrapped.onPartial?.('Stop')
+      expect(await secondRun).toBe('interrupted')
+      expect(bargeIns).toBe(2)
+   })
+
+   it('re-arms on onError and forwards the error to the original callback', async () => {
+      const { synthesizer } = controllableSynthesizer()
+      const controller = new SpeechController([synthesizer])
+      let bargeIns = 0
+      const forwardedErrors: SpeechToTextError[] = []
+      const bargeIn = new BargeIn(controller, {
+         onBargeIn: () => {
+            bargeIns += 1
+         },
+      })
+      const wrapped = bargeIn.attach({
+         onError: (error) => forwardedErrors.push(error),
+      })
+
+      const firstRun = controller.speak('First sentence long enough to stay active.', { locale: 'en-US' })
+      await flush()
+      wrapped.onPartial?.('Hold on')
+      expect(await firstRun).toBe('interrupted')
+      expect(bargeIns).toBe(1)
+
+      const err = new SpeechToTextError('transport', 'disconnected')
+      wrapped.onError?.(err)
+      expect(forwardedErrors).toEqual([err])
+
+      const secondRun = controller.speak('Second sentence long enough to stay active.', { locale: 'en-US' })
+      await flush()
+      wrapped.onPartial?.('Again')
+      expect(await secondRun).toBe('interrupted')
+      expect(bargeIns).toBe(2)
+   })
+
+   it('re-arms on onClose and forwards to the original callback', async () => {
+      const { synthesizer } = controllableSynthesizer()
+      const controller = new SpeechController([synthesizer])
+      let bargeIns = 0
+      let closeCount = 0
+      const bargeIn = new BargeIn(controller, {
+         onBargeIn: () => {
+            bargeIns += 1
+         },
+      })
+      const wrapped = bargeIn.attach({
+         onClose: () => {
+            closeCount += 1
+         },
+      })
+
+      const firstRun = controller.speak('First sentence long enough to stay active.', { locale: 'en-US' })
+      await flush()
+      wrapped.onPartial?.('Wait')
+      expect(await firstRun).toBe('interrupted')
+      expect(bargeIns).toBe(1)
+
+      wrapped.onClose?.()
+      expect(closeCount).toBe(1)
+
+      const secondRun = controller.speak('Second sentence long enough to stay active.', { locale: 'en-US' })
+      await flush()
+      wrapped.onPartial?.('Next')
+      expect(await secondRun).toBe('interrupted')
+      expect(bargeIns).toBe(2)
+   })
+
+   it('re-arms on VAD onVoiceEnd() for consecutive VAD-only utterances', async () => {
+      const { synthesizer } = controllableSynthesizer()
+      const controller = new SpeechController([synthesizer])
+      let bargeIns = 0
+      const bargeIn = new BargeIn(controller, {
+         onBargeIn: () => {
+            bargeIns += 1
+         },
+      })
+
+      const firstRun = controller.speak('First sentence long enough to stay active.', { locale: 'en-US' })
+      await flush()
+      bargeIn.onVoiceStart()
+      expect(await firstRun).toBe('interrupted')
+      expect(bargeIns).toBe(1)
+
+      bargeIn.onVoiceEnd()
+
+      const secondRun = controller.speak('Second sentence long enough to stay active.', { locale: 'en-US' })
+      await flush()
+      bargeIn.onVoiceStart()
+      expect(await secondRun).toBe('interrupted')
+      expect(bargeIns).toBe(2)
    })
 })

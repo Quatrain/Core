@@ -32,6 +32,7 @@ import {
    InjectMetaMiddleware,
    InjectMetaMiddlewareParams,
 } from './middlewares/InjectMetaMiddleware'
+import { backendRbacEntityPolicies } from './rbac/defaultEntityPolicies'
 export {
    Backend,
    BackendAction,
@@ -56,6 +57,7 @@ export {
    UserRepository,
    InjectKeywordsMiddleware,
    InjectMetaMiddleware,
+   backendRbacEntityPolicies,
    Repository,
    BackendContext,
    asyncContextMiddleware,

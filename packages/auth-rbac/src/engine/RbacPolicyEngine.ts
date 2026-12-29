@@ -4,6 +4,8 @@ import type {
   RbacAction,
   HttpMethod,
   FieldAccessMode,
+  FieldRule,
+  FieldWriteOperation,
   RouteRule,
   RouteEvaluationResult,
   SubjectType
@@ -265,50 +267,170 @@ export class RbacPolicyEngine {
   }
 
   /**
-   * Computes the effective Field Access Mode ('hidden' | 'readonly' | 'readwrite')
-   * for a specific entity property across all assigned roles.
-   *
-   * Precedence: 'readwrite' (2) > 'readonly' (1) > 'hidden' (0).
-   *
-   * @param user - Authenticated user context.
-   * @param entity - Entity name (e.g. "okf-document").
-   * @param property - Property/field name (e.g. "soa", "internalNotes").
-   * @returns FieldAccessMode.
+   * Normalizes a single field rule (string mode or detailed rule object) into per-operation booleans and base mode.
    */
-  public getFieldAccess(user: RbacUserContext, entity: string, property: string): FieldAccessMode {
-    const applicableRoles = this.getApplicableRoles(user)
-    if (applicableRoles.length === 0) return 'hidden'
+  private resolveSingleFieldRule(rule: FieldRule): {
+    mode: FieldAccessMode
+    read: boolean
+    create: boolean
+    update: boolean
+  } {
+    if (typeof rule === 'string') {
+      return {
+        mode: rule,
+        read: rule !== 'hidden',
+        create: rule === 'protected' || rule === 'readwrite',
+        update: rule === 'readwrite'
+      }
+    }
 
-    let highestRank = -1 // -1: undefined, 0: hidden, 1: readonly, 2: readwrite
+    const baseMode: FieldAccessMode =
+      rule.mode ||
+      (rule.update === 'allow'
+        ? 'readwrite'
+        : rule.create === 'allow'
+          ? 'protected'
+          : rule.read === 'deny'
+            ? 'hidden'
+            : 'readonly')
+
+    const base = this.resolveSingleFieldRule(baseMode)
+    const read = rule.read !== undefined ? rule.read === 'allow' : base.read
+    const create = rule.create !== undefined ? rule.create === 'allow' : base.create
+    const update = rule.update !== undefined ? rule.update === 'allow' : base.update
+
+    return { mode: baseMode, read, create, update }
+  }
+
+  /**
+   * Resolves effective field mode and per-operation permissions across all assigned and inherited roles.
+   *
+   * Precedence: 'readwrite' (3) > 'protected' (2) > 'readonly' (1) > 'hidden' (0).
+   */
+  private resolveFieldPermissions(
+    user: RbacUserContext,
+    entity: string,
+    property: string
+  ): { mode: FieldAccessMode; read: boolean; create: boolean; update: boolean } {
+    const applicableRoles = this.getApplicableRoles(user)
+    if (applicableRoles.length === 0) {
+      return { mode: 'hidden', read: false, create: false, update: false }
+    }
+
     const rankMap: Record<FieldAccessMode, number> = {
       hidden: 0,
       readonly: 1,
-      readwrite: 2
+      protected: 2,
+      readwrite: 3
     }
     const modeMap: Record<number, FieldAccessMode> = {
       0: 'hidden',
       1: 'readonly',
-      2: 'readwrite'
+      2: 'protected',
+      3: 'readwrite'
     }
+
+    let highestRank = -1
+    let matchedAny = false
+    let canRead = false
+    let canCreate = false
+    let canUpdate = false
 
     for (const role of applicableRoles) {
       const entityRules = role.entities?.[entity]
-      if (entityRules) {
-        const fieldMode = entityRules.fields?.[property] ?? entityRules.defaultMode
-        if (fieldMode) {
-          const rank = rankMap[fieldMode]
-          if (rank > highestRank) {
-            highestRank = rank
-          }
+      if (!entityRules) {
+        continue
+      }
+
+      const explicitRule = entityRules.fields?.[property]
+      const effectiveRule: FieldRule | undefined =
+        explicitRule !== undefined ? explicitRule : entityRules.defaultMode
+
+      if (effectiveRule === undefined) {
+        continue
+      }
+
+      const resolved = this.resolveSingleFieldRule(effectiveRule)
+      const rank = rankMap[resolved.mode]
+      matchedAny = true
+
+      if (rank > highestRank) {
+        highestRank = rank
+        canRead = resolved.read
+        canCreate = resolved.create
+        canUpdate = resolved.update
+      } else if (rank === highestRank) {
+        if (resolved.read) {
+          canRead = true
+        }
+        if (resolved.create) {
+          canCreate = true
+        }
+        if (resolved.update) {
+          canUpdate = true
         }
       }
     }
 
-    return highestRank >= 0 ? modeMap[highestRank] : 'readwrite'
+    if (!matchedAny) {
+      return { mode: 'readwrite', read: true, create: true, update: true }
+    }
+
+    return {
+      mode: modeMap[highestRank],
+      read: canRead,
+      create: canCreate,
+      update: canUpdate
+    }
   }
 
   /**
-   * Sanitizes an outgoing read payload by removing all properties marked as 'hidden'.
+   * Computes the effective Field Access Mode ('hidden' | 'readonly' | 'protected' | 'readwrite')
+   * for a specific entity property across all assigned roles.
+   *
+   * Precedence: 'readwrite' (3) > 'protected' (2) > 'readonly' (1) > 'hidden' (0).
+   *
+   * @param user - Authenticated user context.
+   * @param entity - Entity name (e.g. "okf-document").
+   * @param property - Property/field name (e.g. "soa", "orgId", "internalNotes").
+   * @returns FieldAccessMode.
+   */
+  public getFieldAccess(user: RbacUserContext, entity: string, property: string): FieldAccessMode {
+    return this.resolveFieldPermissions(user, entity, property).mode
+  }
+
+  /**
+   * Returns true if the property is visible to the user on read payloads.
+   */
+  public isFieldVisible(user: RbacUserContext, entity: string, property: string): boolean {
+    return this.resolveFieldPermissions(user, entity, property).read
+  }
+
+  /**
+   * Returns true if the property is writable for the given operation ('create' or 'update').
+   */
+  public isFieldWritable(
+    user: RbacUserContext,
+    entity: string,
+    property: string,
+    operation: FieldWriteOperation = 'update'
+  ): boolean {
+    const resolved = this.resolveFieldPermissions(user, entity, property)
+    if (operation === 'create') {
+      return resolved.create
+    }
+    return resolved.update
+  }
+
+  /**
+   * Returns true if the property is write-once ('protected').
+   */
+  public isFieldProtected(user: RbacUserContext, entity: string, property: string): boolean {
+    return this.getFieldAccess(user, entity, property) === 'protected'
+  }
+
+  /**
+   * Sanitizes an outgoing read payload by removing all properties marked as 'hidden' or `read: 'deny'`.
    *
    * @param user - Authenticated user context.
    * @param entity - Entity name.
@@ -320,12 +442,13 @@ export class RbacPolicyEngine {
     entity: string,
     payload: T
   ): Partial<T> {
-    if (!payload || typeof payload !== 'object') return payload
-    const result: Record<string, any> = {}
+    if (!payload || typeof payload !== 'object') {
+      return payload
+    }
+    const result: Record<string, unknown> = {}
 
     for (const [key, value] of Object.entries(payload)) {
-      const mode = this.getFieldAccess(user, entity, key)
-      if (mode !== 'hidden') {
+      if (this.isFieldVisible(user, entity, key)) {
         result[key] = value
       }
     }
@@ -334,25 +457,29 @@ export class RbacPolicyEngine {
   }
 
   /**
-   * Sanitizes an incoming write payload by stripping any properties marked as 'hidden' or 'readonly'.
-   * Only properties explicitly in 'readwrite' mode are preserved.
+   * Sanitizes an incoming write payload by stripping fields not writable for the target operation.
+   * - On `'create'`: preserves `'readwrite'` and `'protected'` fields (and explicit `create: 'allow'`).
+   * - On `'update'` (default): preserves only `'readwrite'` fields (and explicit `update: 'allow'`).
    *
    * @param user - Authenticated user context.
    * @param entity - Entity name.
-   * @param payload - Incoming update data.
+   * @param payload - Incoming write data.
+   * @param operation - Write operation kind ('create' | 'update'), defaults to 'update'.
    * @returns Safe object containing only writable fields.
    */
   public sanitizeWrite<T extends Record<string, any>>(
     user: RbacUserContext,
     entity: string,
-    payload: T
+    payload: T,
+    operation: FieldWriteOperation = 'update'
   ): Partial<T> {
-    if (!payload || typeof payload !== 'object') return payload
-    const result: Record<string, any> = {}
+    if (!payload || typeof payload !== 'object') {
+      return payload
+    }
+    const result: Record<string, unknown> = {}
 
     for (const [key, value] of Object.entries(payload)) {
-      const mode = this.getFieldAccess(user, entity, key)
-      if (mode === 'readwrite') {
+      if (this.isFieldWritable(user, entity, key, operation)) {
         result[key] = value
       }
     }
@@ -361,16 +488,42 @@ export class RbacPolicyEngine {
   }
 
   /**
-   * Generic sanitization helper for either 'read' or 'write' operations.
+   * Convenience helper sanitizing an incoming create payload (preserves 'protected' and 'readwrite' fields).
+   */
+  public sanitizeCreate<T extends Record<string, any>>(
+    user: RbacUserContext,
+    entity: string,
+    payload: T
+  ): Partial<T> {
+    return this.sanitizeWrite(user, entity, payload, 'create')
+  }
+
+  /**
+   * Convenience helper sanitizing an incoming update payload (strips 'protected', 'readonly', and 'hidden' fields).
+   */
+  public sanitizeUpdate<T extends Record<string, any>>(
+    user: RbacUserContext,
+    entity: string,
+    payload: T
+  ): Partial<T> {
+    return this.sanitizeWrite(user, entity, payload, 'update')
+  }
+
+  /**
+   * Generic sanitization helper for 'read', 'write', 'create', or 'update' operations.
    */
   public sanitizePayload<T extends Record<string, any>>(
     user: RbacUserContext,
     entity: string,
     payload: T,
-    operation: 'read' | 'write'
+    operation: 'read' | 'write' | 'create' | 'update'
   ): Partial<T> {
-    return operation === 'read'
-      ? this.sanitizeRead(user, entity, payload)
-      : this.sanitizeWrite(user, entity, payload)
+    if (operation === 'read') {
+      return this.sanitizeRead(user, entity, payload)
+    }
+    if (operation === 'create') {
+      return this.sanitizeCreate(user, entity, payload)
+    }
+    return this.sanitizeUpdate(user, entity, payload)
   }
 }

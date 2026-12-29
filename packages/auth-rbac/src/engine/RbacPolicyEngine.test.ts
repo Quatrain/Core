@@ -227,4 +227,124 @@ describe('RbacPolicyEngine', () => {
       expect(res3.isThrottled).toBe(true)
     })
   })
+
+  describe('Protected (write-once) Mode & Create/Update Sanitization', () => {
+    const protectedRoles: RoleDefinition[] = [
+      {
+        id: 'viewer',
+        name: 'Viewer',
+        entities: {
+          widget: {
+            defaultMode: 'readonly',
+            fields: {
+              internalSecret: 'hidden'
+            }
+          }
+        }
+      },
+      {
+        id: 'editor',
+        name: 'Editor',
+        inherits: ['viewer'],
+        entities: {
+          widget: {
+            defaultMode: 'readwrite',
+            fields: {
+              orgId: 'protected',
+              createdAt: 'readonly',
+              createdBy: 'readonly',
+              internalSecret: 'hidden',
+              apiToken: { mode: 'readwrite', read: 'deny' }
+            }
+          }
+        }
+      },
+      {
+        id: 'admin',
+        name: 'Admin',
+        inherits: ['editor'],
+        entities: {
+          widget: {
+            defaultMode: 'readwrite',
+            fields: {
+              orgId: 'readwrite',
+              createdAt: 'readonly'
+            }
+          }
+        }
+      }
+    ]
+
+    let protectedEngine: RbacPolicyEngine
+
+    beforeEach(() => {
+      protectedEngine = new RbacPolicyEngine(protectedRoles)
+    })
+
+    it('resolves protected mode with precedence readwrite > protected > readonly > hidden', () => {
+      const viewer: RbacUserContext = { id: 'u1', roles: ['viewer'] }
+      const editor: RbacUserContext = { id: 'u2', roles: ['editor'] }
+      const admin: RbacUserContext = { id: 'u3', roles: ['admin'] }
+
+      expect(protectedEngine.getFieldAccess(viewer, 'widget', 'orgId')).toBe('readonly')
+      expect(protectedEngine.getFieldAccess(editor, 'widget', 'orgId')).toBe('protected')
+      expect(protectedEngine.isFieldProtected(editor, 'widget', 'orgId')).toBe(true)
+      expect(protectedEngine.getFieldAccess(admin, 'widget', 'orgId')).toBe('readwrite')
+      expect(protectedEngine.isFieldProtected(admin, 'widget', 'orgId')).toBe(false)
+    })
+
+    it('allows protected fields on create but strips them on update while always stripping readonly and hidden', () => {
+      const editor: RbacUserContext = { id: 'u2', roles: ['editor'] }
+      const payload = {
+        title: 'Acme Widget',
+        orgId: 'orgs/acme',
+        createdAt: 1700000000000,
+        createdBy: 'users/spoofed',
+        internalSecret: 'top-secret',
+        apiToken: 'tok_live_123'
+      }
+
+      const created = protectedEngine.sanitizeCreate(editor, 'widget', payload)
+      expect(created).toEqual({
+        title: 'Acme Widget',
+        orgId: 'orgs/acme',
+        apiToken: 'tok_live_123'
+      })
+
+      const updated = protectedEngine.sanitizeUpdate(editor, 'widget', payload)
+      expect(updated).toEqual({
+        title: 'Acme Widget',
+        apiToken: 'tok_live_123'
+      })
+
+      // Default sanitizeWrite behaves safely as update
+      const defaultWrite = protectedEngine.sanitizeWrite(editor, 'widget', payload)
+      expect(defaultWrite).toEqual(updated)
+
+      const explicitCreate = protectedEngine.sanitizeWrite(editor, 'widget', payload, 'create')
+      expect(explicitCreate).toEqual(created)
+    })
+
+    it('strips write-only fields (read: deny) on sanitizeRead while keeping them writable', () => {
+      const editor: RbacUserContext = { id: 'u2', roles: ['editor'] }
+      const record = {
+        title: 'Acme Widget',
+        orgId: 'orgs/acme',
+        createdAt: 1700000000000,
+        internalSecret: 'top-secret',
+        apiToken: 'tok_live_123'
+      }
+
+      expect(protectedEngine.isFieldVisible(editor, 'widget', 'apiToken')).toBe(false)
+      expect(protectedEngine.isFieldWritable(editor, 'widget', 'apiToken', 'create')).toBe(true)
+      expect(protectedEngine.isFieldWritable(editor, 'widget', 'apiToken', 'update')).toBe(true)
+
+      const readable = protectedEngine.sanitizeRead(editor, 'widget', record)
+      expect(readable).toEqual({
+        title: 'Acme Widget',
+        orgId: 'orgs/acme',
+        createdAt: 1700000000000
+      })
+    })
+  })
 })

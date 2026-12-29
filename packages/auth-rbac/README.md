@@ -5,8 +5,8 @@
 
 `@quatrain/auth-rbac` is an isomorphic, cloud-native authorization engine designed for the Quatrain ecosystem. It provides unified, declarative access control spanning:
 - **Macro-Security**: Route and endpoint protection (URI patterns + HTTP methods).
-- **Micro-Security (FLS)**: Field-Level Security calculating `hidden`, `readonly`, and `readwrite` modes per entity property.
-- **Automated Payload Sanitization**: `sanitizeRead()` and `sanitizeWrite()` eliminating schema duplication.
+- **Micro-Security (FLS)**: Field-Level Security calculating `hidden`, `readonly`, `protected` (write-once on create, immutable on update), and `readwrite` modes per entity property, plus optional per-operation overrides (e.g. write-only secrets).
+- **Automated Payload Sanitization**: `sanitizeRead()`, `sanitizeCreate()`, `sanitizeUpdate()`, and `sanitizeWrite(user, entity, payload, operation)` eliminating schema duplication.
 - **M2M & AI Agent Defense**: Subject-type separation (`human`, `agent`, `service`) with built-in **tarpitting** (progressive latency injection and request throttling for automated scraping and runaway agent loops).
 - **Isomorphic Middlewares**: Abstract base class with concrete adapters for **Express** and **Astro SSR/API**.
 

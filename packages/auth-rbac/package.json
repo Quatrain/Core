@@ -23,6 +23,7 @@
     "LICENSE.md",
     "src/",
     "dist/",
+    "schemas/",
     "README.md",
     "HOWTO.md",
     "NOTICE.md"

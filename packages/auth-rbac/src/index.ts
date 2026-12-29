@@ -1,6 +1,7 @@
 export * from './types'
 export { RbacPolicyEngine, type RouteActionInput } from './engine/RbacPolicyEngine'
 export { TarpitManager } from './engine/TarpitManager'
+export { compileRoleFile, compilePolicyFiles } from './loaders/policyCompiler'
 export { AbstractRbacMiddleware } from './middlewares/AbstractRbacMiddleware'
 export {
   ExpressRbacMiddleware,

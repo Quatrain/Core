@@ -1,6 +1,17 @@
 import { Auth, AuthParameters, AuthParametersKeys } from './Auth'
 import { User } from '@quatrain/backend'
 import { AuthInterface } from './types/AuthInterface'
+import type {
+   MfaAdapterInterface,
+   MfaChallengeResultInterface,
+   MfaEnrollParamsInterface,
+   MfaEnrollmentResultInterface,
+   MfaFactorInterface,
+   MfaSessionAssuranceInterface,
+   MfaVerificationResultInterface,
+   MfaVerifyParamsInterface,
+} from './types/MfaInterface'
+import { MfaNotSupportedError } from './MfaErrors'
 import { ApiMiddleware, ApiRequest, ApiResponse } from '@quatrain/api'
 import { HttpStatus, HttpHelper } from '@quatrain/http'
 
@@ -9,7 +20,7 @@ import { HttpStatus, HttpHelper } from '@quatrain/http'
  * Implementations should adapt standard authentication methods to specific providers
  * (e.g. Firebase, Supabase, basic auth).
  */
-export abstract class AbstractAuthAdapter implements AuthInterface {
+export abstract class AbstractAuthAdapter implements AuthInterface, MfaAdapterInterface {
    /** The `User` class reference to be used by the adapter. */
    static UserClass = User
    protected _alias: string = ''
@@ -167,5 +178,64 @@ export abstract class AbstractAuthAdapter implements AuthInterface {
     */
    public getEndpointHandler(): any {
       return null
+   }
+
+   /**
+    * Indicates whether this auth adapter supports multi-factor authentication.
+    */
+   public supportsMfa(): boolean {
+      return false
+   }
+
+   /**
+    * Lists enrolled MFA factors for the user associated with the given access token.
+    */
+   public async listMfaFactors(_accessToken: string): Promise<MfaFactorInterface[]> {
+      throw new MfaNotSupportedError()
+   }
+
+   /**
+    * Initiates enrollment of a new MFA factor (TOTP or WebAuthn/FIDO2).
+    */
+   public async enrollMfa(
+      _accessToken: string,
+      _params: MfaEnrollParamsInterface
+   ): Promise<MfaEnrollmentResultInterface> {
+      throw new MfaNotSupportedError()
+   }
+
+   /**
+    * Creates a verification challenge for a registered MFA factor.
+    */
+   public async challengeMfa(
+      _accessToken: string,
+      _factorId: string,
+      _options?: Record<string, unknown>
+   ): Promise<MfaChallengeResultInterface> {
+      throw new MfaNotSupportedError()
+   }
+
+   /**
+    * Verifies an MFA challenge and returns an elevated (aal2) session.
+    */
+   public async verifyMfa(
+      _accessToken: string,
+      _params: MfaVerifyParamsInterface
+   ): Promise<MfaVerificationResultInterface> {
+      throw new MfaNotSupportedError()
+   }
+
+   /**
+    * Removes an enrolled MFA factor from the user's account.
+    */
+   public async unenrollMfa(_accessToken: string, _factorId: string): Promise<void> {
+      throw new MfaNotSupportedError()
+   }
+
+   /**
+    * Resolves the current and next Authenticator Assurance Level (aal1 / aal2) for a token.
+    */
+   public async getSessionAal(_accessToken: string): Promise<MfaSessionAssuranceInterface> {
+      throw new MfaNotSupportedError()
    }
 }

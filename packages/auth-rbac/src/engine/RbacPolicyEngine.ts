@@ -6,6 +6,7 @@ import type {
   FieldAccessMode,
   FieldRule,
   FieldWriteOperation,
+  EntityFieldRules,
   RouteRule,
   RouteEvaluationResult,
   SubjectType
@@ -73,16 +74,68 @@ function matchGlob(pattern: string, uri: string): boolean {
  */
 export class RbacPolicyEngine {
   private readonly roles = new Map<string, RoleDefinition>()
+  private readonly baseEntityPolicies = new Map<string, EntityFieldRules>()
   /**
    * Dedicated manager handling rate-limiting, anomaly detection, and intentional tarpitting latency.
    */
   public readonly tarpitManager: TarpitManager
 
-  constructor(rolesConfig: RoleDefinition[] = [], tarpitManager?: TarpitManager) {
+  constructor(
+    rolesConfig: RoleDefinition[] = [],
+    tarpitManager?: TarpitManager,
+    baseEntityPolicies?: Record<string, EntityFieldRules>
+  ) {
     rolesConfig.forEach((role) => {
       this.registerRole(role)
     })
+    if (baseEntityPolicies) {
+      this.registerEntityPolicies(baseEntityPolicies)
+    }
     this.tarpitManager = tarpitManager || new TarpitManager()
+  }
+
+  /**
+   * Registers or merges a layered base entity policy (e.g. core -> backend -> app overrides).
+   * Later calls selectively override fields and defaultMode while preserving previously registered fields.
+   */
+  public registerEntityPolicy(entityName: string, rules: EntityFieldRules): void {
+    const existing = this.baseEntityPolicies.get(entityName)
+    if (!existing) {
+      this.baseEntityPolicies.set(entityName, {
+        entity: rules.entity || entityName,
+        ...(rules.inherits && { inherits: [...rules.inherits] }),
+        ...(rules.defaultMode !== undefined && { defaultMode: rules.defaultMode }),
+        fields: { ...rules.fields }
+      })
+      return
+    }
+
+    const mergedInherits = Array.from(
+      new Set([...(existing.inherits || []), ...(rules.inherits || [])])
+    )
+
+    this.baseEntityPolicies.set(entityName, {
+      entity: rules.entity || existing.entity || entityName,
+      ...(mergedInherits.length > 0 && { inherits: mergedInherits }),
+      ...(rules.defaultMode !== undefined
+        ? { defaultMode: rules.defaultMode }
+        : existing.defaultMode !== undefined
+          ? { defaultMode: existing.defaultMode }
+          : {}),
+      fields: {
+        ...existing.fields,
+        ...rules.fields
+      }
+    })
+  }
+
+  /**
+   * Registers or merges a map of layered entity policies (e.g. coreRbacEntityPolicies, backendRbacEntityPolicies).
+   */
+  public registerEntityPolicies(policies: Record<string, EntityFieldRules>): void {
+    for (const [entityName, rules] of Object.entries(policies)) {
+      this.registerEntityPolicy(entityName, rules)
+    }
   }
 
   /**
@@ -303,6 +356,54 @@ export class RbacPolicyEngine {
   }
 
   /**
+   * Resolves the effective FieldRule for a given entity and property within a single role,
+   * walking entity `inherits` chains (with cycle detection) across both role-scoped and layered base entity policies.
+   */
+  private resolveEntityRuleForRole(
+    role: RoleDefinition,
+    entityName: string,
+    property: string,
+    visited: Set<string> = new Set()
+  ): { explicit?: FieldRule; fallback?: FieldAccessMode } {
+    if (visited.has(entityName)) {
+      return {}
+    }
+    visited.add(entityName)
+
+    const roleEntity = role.entities?.[entityName]
+    const baseEntity = this.baseEntityPolicies.get(entityName)
+
+    if (!roleEntity && !baseEntity) {
+      return {}
+    }
+
+    if (roleEntity?.fields?.[property] !== undefined) {
+      return { explicit: roleEntity.fields[property] }
+    }
+    if (baseEntity?.fields?.[property] !== undefined) {
+      return { explicit: baseEntity.fields[property] }
+    }
+
+    const parentNames = Array.from(
+      new Set([...(roleEntity?.inherits || []), ...(baseEntity?.inherits || [])])
+    )
+
+    let inheritedFallback: FieldAccessMode | undefined
+    for (const parentName of parentNames) {
+      const parentResult = this.resolveEntityRuleForRole(role, parentName, property, visited)
+      if (parentResult.explicit !== undefined) {
+        return { explicit: parentResult.explicit }
+      }
+      if (inheritedFallback === undefined && parentResult.fallback !== undefined) {
+        inheritedFallback = parentResult.fallback
+      }
+    }
+
+    const directFallback = roleEntity?.defaultMode ?? baseEntity?.defaultMode
+    return { fallback: directFallback ?? inheritedFallback }
+  }
+
+  /**
    * Resolves effective field mode and per-operation permissions across all assigned and inherited roles.
    *
    * Precedence: 'readwrite' (3) > 'protected' (2) > 'readonly' (1) > 'hidden' (0).
@@ -337,14 +438,9 @@ export class RbacPolicyEngine {
     let canUpdate = false
 
     for (const role of applicableRoles) {
-      const entityRules = role.entities?.[entity]
-      if (!entityRules) {
-        continue
-      }
-
-      const explicitRule = entityRules.fields?.[property]
+      const resolvedEntity = this.resolveEntityRuleForRole(role, entity, property)
       const effectiveRule: FieldRule | undefined =
-        explicitRule !== undefined ? explicitRule : entityRules.defaultMode
+        resolvedEntity.explicit !== undefined ? resolvedEntity.explicit : resolvedEntity.fallback
 
       if (effectiveRule === undefined) {
         continue

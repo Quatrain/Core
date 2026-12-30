@@ -347,4 +347,79 @@ describe('RbacPolicyEngine', () => {
       })
     })
   })
+
+  describe('Entity Policy Inheritance & Layered Registration', () => {
+    it('resolves transitive entity inheritance and allows layered application overrides', () => {
+      const layeredEngine = new RbacPolicyEngine([
+        {
+          id: 'editor',
+          name: 'Editor',
+          entities: {
+            widget: {
+              inherits: ['PersistedBaseObject'],
+              fields: {
+                orgId: 'protected'
+              }
+            }
+          }
+        }
+      ])
+
+      // Layer 1: core defaults
+      layeredEngine.registerEntityPolicies({
+        BaseObject: {
+          defaultMode: 'readwrite',
+          fields: {
+            createdAt: 'readonly',
+            createdBy: 'readonly'
+          }
+        }
+      })
+
+      // Layer 2: backend defaults
+      layeredEngine.registerEntityPolicies({
+        PersistedBaseObject: {
+          inherits: ['BaseObject'],
+          fields: {
+            uid: 'readonly',
+            path: 'readonly'
+          }
+        }
+      })
+
+      const editor: RbacUserContext = { id: 'u1', roles: ['editor'] }
+
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'createdAt')).toBe('readonly')
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'uid')).toBe('readonly')
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'orgId')).toBe('protected')
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'title')).toBe('readwrite')
+
+      // Layer 3: selective override on BaseObject preserves other fields
+      layeredEngine.registerEntityPolicy('BaseObject', {
+        fields: {
+          createdBy: 'hidden'
+        }
+      })
+
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'createdBy')).toBe('hidden')
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'createdAt')).toBe('readonly')
+    })
+
+    it('handles cyclic entity inheritance without infinite recursion', () => {
+      const cyclicEngine = new RbacPolicyEngine([
+        {
+          id: 'editor',
+          name: 'Editor',
+          entities: {
+            nodeA: { inherits: ['nodeB'], fields: { a: 'readonly' } },
+            nodeB: { inherits: ['nodeA'], fields: { b: 'protected' } }
+          }
+        }
+      ])
+
+      const editor: RbacUserContext = { id: 'u1', roles: ['editor'] }
+      expect(cyclicEngine.getFieldAccess(editor, 'nodeA', 'b')).toBe('protected')
+      expect(cyclicEngine.getFieldAccess(editor, 'nodeA', 'unknown')).toBe('readwrite')
+    })
+  })
 })

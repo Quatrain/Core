@@ -1,6 +1,6 @@
 import { SupabaseAuthAdapter } from './SupabaseAuthAdapter'
 import { User } from '@quatrain/backend'
-import { AuthenticationError } from '@quatrain/auth'
+import { AuthenticationError, MfaInvalidCodeError } from '@quatrain/auth'
 import { createClient } from '@supabase/supabase-js'
 
 // Mock the dependencies
@@ -503,6 +503,230 @@ describe('SupabaseAuthAdapter', () => {
          await expect(
             adapter.setCustomUserClaims('user-123', claims)
          ).rejects.toThrow(AuthenticationError)
+      })
+   })
+
+   describe('MFA (TOTP, WebAuthn/FIDO2 & AAL)', () => {
+      const makeJwt = (payload: Record<string, unknown>): string => {
+         const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
+         const body = Buffer.from(JSON.stringify(payload)).toString('base64url')
+         return `${header}.${body}.signature`
+      }
+
+      it('reports supportsMfa() as true', () => {
+         expect(adapter.supportsMfa()).toBe(true)
+      })
+
+      it('attaches verified JWT aal claim in getAuthToken()', async () => {
+         const aal2Jwt = makeJwt({ sub: 'user-123', aal: 'aal2' })
+         mockAuth.getUser.mockResolvedValue({
+            data: { user: { id: 'user-123', email: 'admin@example.org' } },
+            error: null,
+         })
+
+         const result = await adapter.getAuthToken(aal2Jwt)
+         expect(result).toEqual({
+            id: 'user-123',
+            email: 'admin@example.org',
+            aal: 'aal2',
+         })
+      })
+
+      it('lists normalized TOTP and WebAuthn factors from getAuthToken()', async () => {
+         mockAuth.getUser.mockResolvedValue({
+            data: {
+               user: {
+                  id: 'user-123',
+                  factors: [
+                     {
+                        id: 'fac-totp-1',
+                        factor_type: 'totp',
+                        status: 'verified',
+                        friendly_name: 'Authenticator App',
+                        created_at: '2026-12-30T10:00:00Z',
+                     },
+                     {
+                        id: 'fac-key-1',
+                        factor_type: 'webauthn',
+                        status: 'verified',
+                        friendly_name: 'Hardware Key',
+                     },
+                  ],
+               },
+            },
+            error: null,
+         })
+
+         const factors = await adapter.listMfaFactors('access-token-1')
+         expect(factors).toEqual([
+            {
+               id: 'fac-totp-1',
+               factorType: 'totp',
+               status: 'verified',
+               friendlyName: 'Authenticator App',
+               createdAt: '2026-12-30T10:00:00Z',
+            },
+            {
+               id: 'fac-key-1',
+               factorType: 'webauthn',
+               status: 'verified',
+               friendlyName: 'Hardware Key',
+            },
+         ])
+      })
+
+      it('enrolls a TOTP factor statelessly via GoTrue /auth/v1/factors', async () => {
+         ;(global.fetch as unknown as jest.Mock).mockResolvedValue({
+            ok: true,
+            status: 200,
+            text: jest.fn().mockResolvedValue(
+               JSON.stringify({
+                  id: 'fac-totp-1',
+                  type: 'totp',
+                  friendly_name: 'Primary TOTP',
+                  totp: {
+                     qr_code: '<svg/>',
+                     secret: 'JBSWY3DPEHPK3PXP',
+                     uri: 'otpauth://totp/Acme:admin@example.org?secret=JBSWY3DPEHPK3PXP',
+                  },
+               })
+            ),
+         })
+
+         const enrolled = await adapter.enrollMfa('access-token-1', {
+            factorType: 'totp',
+            friendlyName: 'Primary TOTP',
+            issuer: 'Acme',
+         })
+
+         expect(global.fetch).toHaveBeenCalledWith(
+            'https://test.supabase.co/auth/v1/factors',
+            expect.objectContaining({
+               method: 'POST',
+               headers: expect.objectContaining({
+                  apikey: 'test-key-123',
+                  Authorization: 'Bearer access-token-1',
+               }),
+            })
+         )
+         expect(enrolled).toEqual({
+            id: 'fac-totp-1',
+            factorType: 'totp',
+            friendlyName: 'Primary TOTP',
+            totp: {
+               qrCode: '<svg/>',
+               secret: 'JBSWY3DPEHPK3PXP',
+               uri: 'otpauth://totp/Acme:admin@example.org?secret=JBSWY3DPEHPK3PXP',
+            },
+         })
+      })
+
+      it('challenges and verifies a factor, returning an elevated aal2 session', async () => {
+         const aal2Jwt = makeJwt({ sub: 'user-123', aal: 'aal2' })
+         ;(global.fetch as unknown as jest.Mock)
+            .mockResolvedValueOnce({
+               ok: true,
+               status: 200,
+               text: jest.fn().mockResolvedValue(
+                  JSON.stringify({
+                     id: 'chal-1',
+                     type: 'totp',
+                     expires_at: 1800000000,
+                  })
+               ),
+            })
+            .mockResolvedValueOnce({
+               ok: true,
+               status: 200,
+               text: jest.fn().mockResolvedValue(
+                  JSON.stringify({
+                     access_token: aal2Jwt,
+                     refresh_token: 'ref-aal2',
+                     expires_in: 3600,
+                     user: { id: 'user-123' },
+                  })
+               ),
+            })
+
+         const challenge = await adapter.challengeMfa('access-token-1', 'fac-totp-1')
+         expect(challenge).toEqual({
+            id: 'chal-1',
+            factorType: 'totp',
+            expiresAt: 1800000000,
+         })
+
+         const verified = await adapter.verifyMfa('access-token-1', {
+            factorId: 'fac-totp-1',
+            challengeId: 'chal-1',
+            code: '654321',
+         })
+         expect(verified).toEqual({
+            accessToken: aal2Jwt,
+            refreshToken: 'ref-aal2',
+            expiresIn: 3600,
+            aal: 'aal2',
+            user: { id: 'user-123' },
+         })
+      })
+
+      it('throws MfaInvalidCodeError when GoTrue rejects a verification code', async () => {
+         ;(global.fetch as unknown as jest.Mock).mockResolvedValue({
+            ok: false,
+            status: 422,
+            text: jest.fn().mockResolvedValue(
+               JSON.stringify({
+                  error_code: 'mfa_verification_failed',
+                  msg: 'Invalid TOTP code entered',
+               })
+            ),
+         })
+
+         await expect(
+            adapter.verifyMfa('access-token-1', {
+               factorId: 'fac-totp-1',
+               challengeId: 'chal-1',
+               code: '000000',
+            })
+         ).rejects.toThrow(MfaInvalidCodeError)
+      })
+
+      it('unenrolls a factor via DELETE /auth/v1/factors/:id', async () => {
+         ;(global.fetch as unknown as jest.Mock).mockResolvedValue({
+            ok: true,
+            status: 200,
+            text: jest.fn().mockResolvedValue(JSON.stringify({ id: 'fac-totp-1' })),
+         })
+
+         await adapter.unenrollMfa('access-token-1', 'fac-totp-1')
+
+         expect(global.fetch).toHaveBeenCalledWith(
+            'https://test.supabase.co/auth/v1/factors/fac-totp-1',
+            expect.objectContaining({ method: 'DELETE' })
+         )
+      })
+
+      it('computes currentLevel and nextLevel in getSessionAal()', async () => {
+         const aal1Jwt = makeJwt({
+            sub: 'user-123',
+            aal: 'aal1',
+            amr: [{ method: 'password', timestamp: 1700000000 }],
+         })
+         mockAuth.getUser.mockResolvedValue({
+            data: {
+               user: {
+                  id: 'user-123',
+                  factors: [{ id: 'fac-1', factor_type: 'totp', status: 'verified' }],
+               },
+            },
+            error: null,
+         })
+
+         const aal = await adapter.getSessionAal(aal1Jwt)
+         expect(aal).toEqual({
+            currentLevel: 'aal1',
+            nextLevel: 'aal2',
+            currentAuthenticationMethods: [{ method: 'password', timestamp: 1700000000 }],
+         })
       })
    })
 })

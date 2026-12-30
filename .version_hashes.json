@@ -395,9 +395,9 @@
     "last_published": "2026-09-24T10:05:51.449Z"
   },
   "@quatrain/auth-rbac": {
-    "version": "1.0.3",
-    "hash": "demmr/dKGsNcOnR3HYtuzSiwBn8=-add1f403a9032c9789ae8d72cf45f315a782097286c3eb1a5e327fe62a5e495c",
-    "last_published": "2026-12-30T09:16:48.100Z"
+    "version": "1.0.4",
+    "hash": "5iTJOtJ6czzpttjjF2+qlamcDPA=-add1f403a9032c9789ae8d72cf45f315a782097286c3eb1a5e327fe62a5e495c",
+    "last_published": "2026-12-30T14:12:11.816Z"
   },
   "@quatrain/ai-openai": {
     "version": "1.1.3",

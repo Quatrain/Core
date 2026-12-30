@@ -217,14 +217,14 @@ describe('SupabaseAuthAdapter', () => {
          )
       })
 
-      it('should include error message from supabase and throw AuthenticationError when token is invalid or expired', async () => {
+      it('throws sanitized AuthenticationError when token is invalid or expired without leaking upstream error details', async () => {
          mockAuth.getUser.mockResolvedValue({
             data: null,
             error: { message: 'Invalid JWT: token is expired' },
          })
 
          await expect(adapter.getAuthToken('expired-token')).rejects.toThrow(
-            'Unable to retrieve auth token from Supabase: Invalid JWT: token is expired'
+            'Unable to retrieve auth token from Supabase'
          )
          await expect(adapter.getAuthToken('expired-token')).rejects.toBeInstanceOf(
             AuthenticationError
@@ -785,9 +785,12 @@ describe('SupabaseAuthAdapter', () => {
             friendlyName: 'Acme Hardware Key',
          })
 
-         const regChallenge = await adapter.challengeMfa('tok-1', 'fac-key-1', {
-            webauthn: { rpId: 'app.example.org', rpOrigins: ['https://app.example.org'] },
-         })
+         const regChallenge = await adapter.challengeMfa('tok-1', 'fac-key-1')
+         expect(global.fetch).toHaveBeenNthCalledWith(
+            2,
+            'https://test.supabase.co/auth/v1/factors/fac-key-1/challenge',
+            expect.objectContaining({ body: JSON.stringify({}) })
+         )
          expect(regChallenge.webauthn?.type).toBe('create')
          expect(regChallenge.webauthn?.creationOptions?.challenge).toBe('Y2hhbGxlbmdl')
 
@@ -821,9 +824,7 @@ describe('SupabaseAuthAdapter', () => {
             })
          )
 
-         const authChallenge = await adapter.challengeMfa('tok-1', 'fac-key-1', {
-            webauthn: { rpId: 'app.example.org' },
-         })
+         const authChallenge = await adapter.challengeMfa('tok-1', 'fac-key-1')
          expect(authChallenge.webauthn?.type).toBe('request')
          expect(authChallenge.webauthn?.requestOptions?.rpId).toBe('app.example.org')
 
@@ -850,6 +851,7 @@ describe('SupabaseAuthAdapter', () => {
          ['empty response object', {}],
          ['empty access_token', { access_token: '' }],
          ['malformed non-JWT token', { access_token: 'not-a-jwt' }],
+         ['JWT missing aal claim', { access_token: makeJwt({ sub: 'u1' }) }],
          ['downgraded aal1 JWT', { access_token: makeJwt({ sub: 'u1', aal: 'aal1' }) }],
       ])('fails closed on verifyMfa when GoTrue returns %s', async (_label, payload) => {
          mockAuth.getUser.mockResolvedValue({
@@ -864,6 +866,92 @@ describe('SupabaseAuthAdapter', () => {
                factorId: 'fac-totp-1',
                challengeId: 'chal-1',
                code: '654321',
+            })
+         ).rejects.toThrow(AuthenticationError)
+      })
+
+      it('fails closed on verifyMfa when getUser rejects the returned aal2 JWT', async () => {
+         const aal2Jwt = makeJwt({ sub: 'u1', aal: 'aal2' })
+         mockAuth.getUser.mockResolvedValue({
+            data: { user: null },
+            error: { message: 'Invalid signature' },
+         })
+         ;(global.fetch as unknown as jest.Mock).mockResolvedValue(
+            mockFetchJson(200, { access_token: aal2Jwt })
+         )
+
+         await expect(
+            adapter.verifyMfa('access-token-1', {
+               factorType: 'totp',
+               factorId: 'fac-totp-1',
+               challengeId: 'chal-1',
+               code: '654321',
+            })
+         ).rejects.toThrow(AuthenticationError)
+      })
+
+      it('rejects client-supplied WebAuthn RP options in challengeMfa() fail-fast', async () => {
+         await expect(
+            adapter.challengeMfa('tok-1', 'fac-key-1', {
+               webauthn: { rpId: 'app.example.org' },
+            })
+         ).rejects.toThrow(AuthenticationError)
+         expect(global.fetch).not.toHaveBeenCalled()
+      })
+
+      it('rejects malformed factor entries in listMfaFactors() (null entry, missing id, unknown status)', async () => {
+         mockAuth.getUser.mockResolvedValueOnce({
+            data: { user: { id: 'u1', factors: [null] } },
+            error: null,
+         })
+         await expect(adapter.listMfaFactors('tok')).rejects.toThrow(AuthenticationError)
+
+         mockAuth.getUser.mockResolvedValueOnce({
+            data: { user: { id: 'u1', factors: [{ factor_type: 'totp', status: 'verified' }] } },
+            error: null,
+         })
+         await expect(adapter.listMfaFactors('tok')).rejects.toThrow(AuthenticationError)
+
+         mockAuth.getUser.mockResolvedValueOnce({
+            data: {
+               user: {
+                  id: 'u1',
+                  factors: [{ id: 'f1', factor_type: 'totp', status: 'pending' }],
+               },
+            },
+            error: null,
+         })
+         await expect(adapter.listMfaFactors('tok')).rejects.toThrow(AuthenticationError)
+      })
+
+      it('rejects malformed WebAuthn credential_options and missing assertion signature', async () => {
+         ;(global.fetch as unknown as jest.Mock).mockResolvedValueOnce(
+            mockFetchJson(200, {
+               id: 'chal-1',
+               type: 'webauthn',
+               webauthn: {
+                  type: 'create',
+                  credential_options: { publicKey: { rp: { name: 'Acme' } } },
+               },
+            })
+         )
+         await expect(adapter.challengeMfa('tok', 'fac-key-1')).rejects.toThrow(AuthenticationError)
+
+         await expect(
+            adapter.verifyMfa('tok', {
+               factorType: 'webauthn',
+               factorId: 'fac-key-1',
+               challengeId: 'chal-1',
+               credential: {
+                  id: 'cred-1',
+                  rawId: 'cred-1',
+                  type: 'public-key',
+                  response: {
+                     clientDataJSON: 'eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0',
+                     authenticatorData: 'SZYN5Yg',
+                     signature: '',
+                  },
+               },
             })
          ).rejects.toThrow(AuthenticationError)
       })

@@ -234,7 +234,11 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
       }
 
       if (!response.ok) {
-         const errorCode = typeof data.error_code === 'string' ? data.error_code : ''
+         const errorCode =
+            (typeof data.error_code === 'string' && data.error_code) ||
+            (typeof data.code === 'string' && data.code) ||
+            response.headers?.get?.('x-sb-error-code') ||
+            ''
          const retryAfter = response.headers?.get?.('retry-after') ?? null
          throw this.mapMfaError(response.status, errorCode, operation, retryAfter)
       }
@@ -247,7 +251,7 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
     * 
     * @param bearer - Raw JWT string.
     * @returns The decoded user object (augmented with `aal` when present in the verified JWT).
-    * @throws {AuthenticationError} If verification fails.
+    * @throws {AuthenticationError} If verification fails (sanitized message; upstream details logged at debug level).
     */
    async getAuthToken(bearer: string) {
       const token = await this._client.auth.getUser(bearer)
@@ -259,8 +263,10 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
          }
          return token.data.user
       }
-      const reason = token.error?.message ? `: ${token.error.message}` : ''
-      throw new AuthenticationError(`Unable to retrieve auth token from Supabase${reason}`)
+      if (token.error?.message) {
+         Auth.debug(`Supabase getUser failed: ${token.error.message}`)
+      }
+      throw new AuthenticationError('Unable to retrieve auth token from Supabase')
    }
 
    /**
@@ -423,26 +429,41 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
    /**
     * Lists all MFA factors enrolled for the user identified by `accessToken`.
     * Works statelessly with both self-hosted GoTrue containers and managed Supabase.
+    * Validates every returned factor entry fail-fast.
     */
    public override async listMfaFactors(accessToken: string): Promise<MfaFactorInterface[]> {
       const user = await this.getAuthToken(accessToken)
-      const rawFactors = Array.isArray(user.factors) ? user.factors : []
+      const rawFactors: unknown[] = Array.isArray(user.factors) ? user.factors : []
 
-      return rawFactors
-         .filter(
-            (factor: Record<string, unknown>) =>
-               factor.factor_type === 'totp' || factor.factor_type === 'webauthn'
-         )
-         .map((factor: Record<string, unknown>): MfaFactorInterface => ({
-            id: String(factor.id),
-            factorType: factor.factor_type as MfaFactorType,
-            status: (factor.status === 'verified' ? 'verified' : 'unverified') as MfaFactorStatus,
+      const normalized: MfaFactorInterface[] = []
+      for (const entry of rawFactors) {
+         if (!entry || typeof entry !== 'object') {
+            throw new AuthenticationError('Invalid GoTrue MFA response: malformed factor entry.')
+         }
+         const factor = entry as Record<string, unknown>
+         if (factor.factor_type !== 'totp' && factor.factor_type !== 'webauthn') {
+            continue
+         }
+         const id = this.requireNonEmptyString(factor.id, 'factor.id')
+         if (factor.status !== 'verified' && factor.status !== 'unverified') {
+            throw new AuthenticationError('Invalid GoTrue MFA response: unsupported factor status.')
+         }
+         const status: MfaFactorStatus = factor.status
+         const factorType: MfaFactorType = factor.factor_type
+
+         normalized.push({
+            id,
+            factorType,
+            status,
             ...(typeof factor.friendly_name === 'string' && {
                friendlyName: factor.friendly_name,
             }),
             ...(typeof factor.created_at === 'string' && { createdAt: factor.created_at }),
             ...(typeof factor.updated_at === 'string' && { updatedAt: factor.updated_at }),
-         }))
+         })
+      }
+
+      return normalized
    }
 
    /**
@@ -497,23 +518,80 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
    }
 
    /**
+    * Validates and extracts neutral WebAuthn creation options from GoTrue's `credential_options`.
+    */
+   protected parseWebAuthnCreationOptions(
+      raw: Record<string, unknown>
+   ): WebAuthnCreationOptionsInterface {
+      const challenge = this.requireNonEmptyString(raw.challenge, 'webauthn.creationOptions.challenge')
+      const rawRp = raw.rp && typeof raw.rp === 'object' ? (raw.rp as Record<string, unknown>) : null
+      if (!rawRp) {
+         throw new AuthenticationError('Invalid GoTrue MFA response: missing webauthn.creationOptions.rp.')
+      }
+      const rpName = this.requireNonEmptyString(rawRp.name, 'webauthn.creationOptions.rp.name')
+      const rawUser =
+         raw.user && typeof raw.user === 'object' ? (raw.user as Record<string, unknown>) : null
+      if (!rawUser) {
+         throw new AuthenticationError(
+            'Invalid GoTrue MFA response: missing webauthn.creationOptions.user.'
+         )
+      }
+      const userId = this.requireNonEmptyString(rawUser.id, 'webauthn.creationOptions.user.id')
+      const userName = this.requireNonEmptyString(rawUser.name, 'webauthn.creationOptions.user.name')
+      const userDisplayName = this.requireNonEmptyString(
+         rawUser.displayName,
+         'webauthn.creationOptions.user.displayName'
+      )
+      if (!Array.isArray(raw.pubKeyCredParams) || raw.pubKeyCredParams.length === 0) {
+         throw new AuthenticationError(
+            'Invalid GoTrue MFA response: missing webauthn.creationOptions.pubKeyCredParams.'
+         )
+      }
+
+      return {
+         ...(raw as Partial<WebAuthnCreationOptionsInterface>),
+         challenge,
+         rp: {
+            ...(typeof rawRp.id === 'string' && { id: rawRp.id }),
+            name: rpName,
+         },
+         user: {
+            id: userId,
+            name: userName,
+            displayName: userDisplayName,
+         },
+         pubKeyCredParams: raw.pubKeyCredParams as WebAuthnCreationOptionsInterface['pubKeyCredParams'],
+      }
+   }
+
+   /**
+    * Validates and extracts neutral WebAuthn request options from GoTrue's `credential_options`.
+    */
+   protected parseWebAuthnRequestOptions(
+      raw: Record<string, unknown>
+   ): WebAuthnRequestOptionsInterface {
+      const challenge = this.requireNonEmptyString(raw.challenge, 'webauthn.requestOptions.challenge')
+      return {
+         ...(raw as Partial<WebAuthnRequestOptionsInterface>),
+         challenge,
+      }
+   }
+
+   /**
     * Issues a GoTrue MFA challenge for a registered factor via `/auth/v1/factors/:id/challenge`.
-    * Translates neutral `WebAuthnChallengeOptionsInterface` into GoTrue's wire envelope and back.
+    *
+    * Note: GoTrue configures WebAuthn Relying Party (`rpId`/`rpOrigins`) server-side;
+    * client-supplied `options.webauthn` overrides are rejected fail-fast rather than silently ignored.
     */
    public override async challengeMfa(
       accessToken: string,
       factorId: string,
       options?: MfaChallengeOptionsInterface
    ): Promise<MfaChallengeResultInterface> {
-      const requestBody: Record<string, unknown> = {}
-      if (options?.webauthn) {
-         const rpId = this.requireNonEmptyString(options.webauthn.rpId, 'webauthn.rpId')
-         requestBody.webauthn = {
-            rpId,
-            ...(options.webauthn.rpOrigins !== undefined && {
-               rpOrigins: options.webauthn.rpOrigins,
-            }),
-         }
+      if (options?.webauthn !== undefined) {
+         throw new AuthenticationError(
+            'Client-supplied WebAuthn RP options are not supported by SupabaseAuthAdapter; configure RP settings on GoTrue.'
+         )
       }
 
       const data = await this.mfaRequest(
@@ -521,7 +599,7 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
          accessToken,
          'POST',
          'challenge',
-         requestBody
+         {}
       )
 
       const id = this.requireNonEmptyString(data.id, 'id')
@@ -562,12 +640,12 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
          if (ceremonyType === 'create') {
             webauthn = {
                type: 'create',
-               creationOptions: unwrapped as unknown as WebAuthnCreationOptionsInterface,
+               creationOptions: this.parseWebAuthnCreationOptions(unwrapped),
             }
          } else {
             webauthn = {
                type: 'request',
-               requestOptions: unwrapped as unknown as WebAuthnRequestOptionsInterface,
+               requestOptions: this.parseWebAuthnRequestOptions(unwrapped),
             }
          }
       }
@@ -602,24 +680,39 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
          if (
             !credential ||
             typeof credential.id !== 'string' ||
+            credential.id.trim().length === 0 ||
             typeof credential.rawId !== 'string' ||
+            credential.rawId.trim().length === 0 ||
             credential.type !== 'public-key' ||
             !credential.response ||
-            typeof credential.response.clientDataJSON !== 'string'
+            typeof credential.response.clientDataJSON !== 'string' ||
+            credential.response.clientDataJSON.trim().length === 0
          ) {
             throw new AuthenticationError('Invalid WebAuthn credential response payload.')
          }
 
-         const ceremonyType: 'create' | 'request' =
-            'attestationObject' in credential.response
-               ? 'create'
-               : 'authenticatorData' in credential.response
-                 ? 'request'
-                 : (() => {
-                      throw new AuthenticationError(
-                         'Unable to determine WebAuthn ceremony type from credential response.'
-                      )
-                   })()
+         let ceremonyType: 'create' | 'request'
+         if ('attestationObject' in credential.response) {
+            this.requireNonEmptyString(
+               credential.response.attestationObject,
+               'credential.response.attestationObject'
+            )
+            ceremonyType = 'create'
+         } else if ('authenticatorData' in credential.response) {
+            this.requireNonEmptyString(
+               credential.response.authenticatorData,
+               'credential.response.authenticatorData'
+            )
+            this.requireNonEmptyString(
+               credential.response.signature,
+               'credential.response.signature'
+            )
+            ceremonyType = 'request'
+         } else {
+            throw new AuthenticationError(
+               'Unable to determine WebAuthn ceremony type from credential response.'
+            )
+         }
 
          body = {
             challenge_id: challengeId,

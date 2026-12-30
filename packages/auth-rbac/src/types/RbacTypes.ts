@@ -112,10 +112,83 @@ export interface RouteRule {
 export interface EntityFieldRules {
   /** Target entity or schema name (e.g. "okf-document", "user", "customer-profile") */
   entity?: string
+  /** Optional parent entity names whose defaultMode and field rules are inherited (e.g. ["PersistedBaseObject"]) */
+  inherits?: string[]
   /** Default mode applied when a property is not explicitly defined in `fields` */
   defaultMode?: FieldAccessMode
   /** Property-to-rule mapping (e.g. { "soa": "readonly", "orgId": "protected", "internalNotes": "hidden" }) */
   fields: Record<string, FieldRule>
+}
+
+/**
+ * Multi-tenant scope boundary for declarative role endpoint rules.
+ */
+export type TenantScope = 'own' | 'company' | 'managed_companies' | 'all'
+
+/**
+ * Declarative endpoint permission entry inside a namespace block (one-file-per-role JSON format).
+ */
+export interface RoleEndpointRuleConfigInterface {
+  /** Path relative to the namespace (e.g. "/", "/:uid", "/**"). */
+  path: string
+  /** Allowed semantic actions or HTTP verbs. */
+  verbs: (RbacAction | HttpMethod)[]
+  /** Explicit allow/deny decision (defaults to 'allow'). */
+  access?: AccessDecision
+  /** Optional tenant scope override. */
+  scope?: TenantScope
+  /** Optional human-readable rationale. */
+  description?: string
+}
+
+/**
+ * Declarative namespace block grouping endpoint rules (one-file-per-role JSON format).
+ */
+export interface RoleNamespaceConfigInterface {
+  /** API domain namespace (e.g. "users", "widgets", or "*"). */
+  namespace: string
+  /** Default tenant scope applied to endpoints in this namespace. */
+  defaultScope?: TenantScope
+  /** Endpoint permission rules within this namespace. */
+  endpoints: RoleEndpointRuleConfigInterface[]
+}
+
+/**
+ * One-file-per-role JSON document contract compiled into a RoleDefinition.
+ */
+export interface RoleFileConfigInterface {
+  /** Optional schema version. */
+  version?: string
+  /** Optional URL prefix prepended to namespaces (defaults to '/api'). */
+  apiPrefix?: string
+  /** Unique role identifier. */
+  id: string
+  /** Human-readable role label. */
+  name: string
+  /** Optional description. */
+  description?: string
+  /** Optional parent role IDs whose permissions are inherited. */
+  inherits?: string[]
+  /** Optional subject category restrictions. */
+  subjectTypes?: SubjectType[]
+  /** Accessible namespaces and endpoints. */
+  namespaces: RoleNamespaceConfigInterface[]
+  /** Optional tarpitting configuration. */
+  tarpit?: TarpitRuleConfig
+}
+
+/**
+ * One-file-per-role entity field rights JSON document contract.
+ */
+export interface EntityRightsFileConfigInterface {
+  /** Optional schema version. */
+  version?: string
+  /** Target role identifier matching a RoleFileConfigInterface. */
+  roleId: string
+  /** Whether role hierarchy inheritance applies to entity field rules (defaults to true). */
+  inheritRoleHierarchy?: boolean
+  /** Map of entity names to field-level security policies. */
+  entities: Record<string, EntityFieldRules>
 }
 
 /**

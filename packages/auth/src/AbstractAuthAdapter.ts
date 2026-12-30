@@ -3,6 +3,7 @@ import { User } from '@quatrain/backend'
 import { AuthInterface } from './types/AuthInterface'
 import type {
    MfaAdapterInterface,
+   MfaChallengeOptionsInterface,
    MfaChallengeResultInterface,
    MfaEnrollParamsInterface,
    MfaEnrollmentResultInterface,
@@ -210,13 +211,13 @@ export abstract class AbstractAuthAdapter implements AuthInterface, MfaAdapterIn
    public async challengeMfa(
       _accessToken: string,
       _factorId: string,
-      _options?: Record<string, unknown>
+      _options?: MfaChallengeOptionsInterface
    ): Promise<MfaChallengeResultInterface> {
       throw new MfaNotSupportedError()
    }
 
    /**
-    * Verifies an MFA challenge and returns an elevated (aal2) session.
+    * Verifies an MFA challenge and returns a guaranteed elevated (`aal2`) session.
     */
    public async verifyMfa(
       _accessToken: string,
@@ -233,9 +234,26 @@ export abstract class AbstractAuthAdapter implements AuthInterface, MfaAdapterIn
    }
 
    /**
-    * Resolves the current and next Authenticator Assurance Level (aal1 / aal2) for a token.
+    * Resolves the current and next Authenticator Assurance Level (`aal1` / `aal2`) for a validated token.
     */
    public async getSessionAal(_accessToken: string): Promise<MfaSessionAssuranceInterface> {
+      throw new MfaNotSupportedError()
+   }
+
+   /**
+    * Generates one-time recovery codes for the user (optional adapter capability).
+    */
+   public async generateRecoveryCodes(_accessToken: string): Promise<string[]> {
+      throw new MfaNotSupportedError()
+   }
+
+   /**
+    * Verifies and consumes a single-use recovery code to return an elevated (`aal2`) session.
+    */
+   public async verifyRecoveryCode(
+      _accessToken: string,
+      _code: string
+   ): Promise<MfaVerificationResultInterface> {
       throw new MfaNotSupportedError()
    }
 }

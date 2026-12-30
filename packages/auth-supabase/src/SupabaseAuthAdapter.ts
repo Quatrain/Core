@@ -5,9 +5,12 @@ import {
    AuthenticationError,
    AuthParameters,
    MfaInvalidCodeError,
+   MfaNotEnrolledError,
+   MfaRequiredError,
 } from '@quatrain/auth'
 import type {
    MfaAssuranceLevel,
+   MfaChallengeOptionsInterface,
    MfaChallengeResultInterface,
    MfaEnrollParamsInterface,
    MfaEnrollmentResultInterface,
@@ -17,6 +20,9 @@ import type {
    MfaSessionAssuranceInterface,
    MfaVerificationResultInterface,
    MfaVerifyParamsInterface,
+   MfaWebAuthnChallengePayloadInterface,
+   WebAuthnCreationOptionsInterface,
+   WebAuthnRequestOptionsInterface,
 } from '@quatrain/auth'
 
 import { createClient } from '@supabase/supabase-js'
@@ -101,10 +107,12 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
    }
 
    /**
-    * Decodes the payload section of a verified JWT string without mutating global client state.
+    * Extracts claims from a JWT payload **ONLY AFTER** the token signature has been
+    * cryptographically verified by GoTrue via `this._client.auth.getUser(token)`.
+    * Never call this helper on an unverified token.
     */
-   protected decodeJwtPayload(token: string): Record<string, unknown> | null {
-      const parts = token.split('.')
+   protected extractValidatedJwtClaims(verifiedToken: string): Record<string, unknown> | null {
+      const parts = verifiedToken.split('.')
       if (parts.length !== 3) {
          return null
       }
@@ -123,27 +131,94 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
    }
 
    /**
+    * Validates that a response field is a non-empty string; fails fast with AuthenticationError otherwise.
+    */
+   protected requireNonEmptyString(value: unknown, fieldName: string): string {
+      if (typeof value !== 'string' || value.trim().length === 0) {
+         throw new AuthenticationError(`Invalid GoTrue MFA response: missing ${fieldName}.`)
+      }
+      return value
+   }
+
+   /**
+    * Validates that a GoTrue factor type is strictly `'totp'` or `'webauthn'`.
+    */
+   protected parseMfaFactorType(value: unknown): MfaFactorType {
+      if (value === 'totp' || value === 'webauthn') {
+         return value
+      }
+      throw new AuthenticationError('Invalid GoTrue MFA response: unsupported factor type.')
+   }
+
+   /**
+    * Maps explicit GoTrue MFA error codes per operation without leaking raw provider internals.
+    */
+   protected mapMfaError(
+      status: number,
+      errorCode: string,
+      operation: 'enroll' | 'challenge' | 'verify' | 'unenroll',
+      retryAfterHeader: string | null
+   ): AuthenticationError {
+      if (status === 429) {
+         const suffix = retryAfterHeader ? ` Retry after ${retryAfterHeader}s.` : ''
+         return new AuthenticationError(`MFA rate limit exceeded.${suffix}`)
+      }
+
+      if (errorCode === 'insufficient_aal' || errorCode === 'mfa_required') {
+         return new MfaRequiredError('Multi-factor authentication is required.')
+      }
+
+      if (errorCode === 'mfa_factor_not_found') {
+         return new MfaNotEnrolledError('Requested MFA factor was not found.')
+      }
+
+      if (
+         operation === 'verify' &&
+         (errorCode === 'mfa_verification_failed' ||
+            errorCode === 'mfa_challenge_expired' ||
+            errorCode === 'mfa_verification_rejected')
+      ) {
+         return new MfaInvalidCodeError('Invalid or expired MFA verification code.')
+      }
+
+      if (status === 401 || status === 403) {
+         return new AuthenticationError('Authentication failed for MFA request.')
+      }
+
+      return new AuthenticationError(`MFA ${operation} operation failed (HTTP ${status}).`)
+   }
+
+   /**
     * Executes an authenticated GoTrue REST API request statelessly for a specific user access token.
+    * Prefers `supabasePublishableKey` when configured for user-scoped calls.
     */
    protected async mfaRequest(
       path: string,
       accessToken: string,
       method: 'GET' | 'POST' | 'DELETE',
+      operation: 'enroll' | 'challenge' | 'verify' | 'unenroll',
       body?: Record<string, unknown>
    ): Promise<Record<string, unknown>> {
       const baseUrl = String(this._params.config?.supabaseUrl || '').replace(/\/+$/, '')
-      const apiKey = String(this._params.config?.supabaseKey || '')
+      const apiKey = String(
+         this._params.config?.supabasePublishableKey || this._params.config?.supabaseKey || ''
+      )
       const url = `${baseUrl}/auth/v1${path}`
 
-      const response = await fetch(url, {
-         method,
-         headers: {
-            apikey: apiKey,
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-         },
-         ...(body !== undefined && { body: JSON.stringify(body) }),
-      })
+      let response: Response
+      try {
+         response = await fetch(url, {
+            method,
+            headers: {
+               apikey: apiKey,
+               Authorization: `Bearer ${accessToken}`,
+               'Content-Type': 'application/json',
+            },
+            ...(body !== undefined && { body: JSON.stringify(body) }),
+         })
+      } catch {
+         throw new AuthenticationError(`MFA ${operation} network request failed.`)
+      }
 
       const text = await response.text()
       let data: Record<string, unknown> = {}
@@ -154,28 +229,14 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
                data = parsed as Record<string, unknown>
             }
          } catch {
-            data = { message: text }
+            data = {}
          }
       }
 
       if (!response.ok) {
-         const errorMessage =
-            (typeof data.msg === 'string' && data.msg) ||
-            (typeof data.message === 'string' && data.message) ||
-            (typeof data.error_description === 'string' && data.error_description) ||
-            `GoTrue MFA request failed with status ${response.status}`
          const errorCode = typeof data.error_code === 'string' ? data.error_code : ''
-
-         if (
-            response.status === 422 ||
-            errorCode.includes('mfa') ||
-            errorMessage.toLowerCase().includes('invalid totp') ||
-            errorMessage.toLowerCase().includes('invalid code')
-         ) {
-            throw new MfaInvalidCodeError(errorMessage)
-         }
-
-         throw new AuthenticationError(errorMessage)
+         const retryAfter = response.headers?.get?.('retry-after') ?? null
+         throw this.mapMfaError(response.status, errorCode, operation, retryAfter)
       }
 
       return data
@@ -191,7 +252,7 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
    async getAuthToken(bearer: string) {
       const token = await this._client.auth.getUser(bearer)
       if (token.data && token.data.user) {
-         const payload = this.decodeJwtPayload(bearer)
+         const payload = this.extractValidatedJwtClaims(bearer)
          const aal = payload?.aal
          if (aal === 'aal1' || aal === 'aal2') {
             return { ...token.data.user, aal }
@@ -391,90 +452,198 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
       accessToken: string,
       params: MfaEnrollParamsInterface
    ): Promise<MfaEnrollmentResultInterface> {
-      const payload: Record<string, unknown> = {
-         factor_type: params.factorType,
-         ...(params.friendlyName !== undefined && { friendly_name: params.friendlyName }),
-         ...(params.issuer !== undefined && { issuer: params.issuer }),
-         ...(params.webauthn !== undefined && { webauthn: params.webauthn }),
+      const payload: Record<string, unknown> =
+         params.factorType === 'totp'
+            ? {
+                 factor_type: 'totp',
+                 ...(params.friendlyName !== undefined && { friendly_name: params.friendlyName }),
+                 ...(params.issuer !== undefined && { issuer: params.issuer }),
+              }
+            : {
+                 factor_type: 'webauthn',
+                 ...(params.friendlyName !== undefined && { friendly_name: params.friendlyName }),
+              }
+
+      const data = await this.mfaRequest('/factors', accessToken, 'POST', 'enroll', payload)
+      const id = this.requireNonEmptyString(data.id, 'id')
+      const factorType = this.parseMfaFactorType(data.type)
+
+      if (factorType === 'totp') {
+         const rawTotp =
+            data.totp && typeof data.totp === 'object'
+               ? (data.totp as Record<string, unknown>)
+               : null
+         if (!rawTotp) {
+            throw new AuthenticationError('Invalid GoTrue MFA response: missing totp payload.')
+         }
+
+         return {
+            id,
+            factorType,
+            ...(typeof data.friendly_name === 'string' && { friendlyName: data.friendly_name }),
+            totp: {
+               qrCode: this.requireNonEmptyString(rawTotp.qr_code, 'totp.qr_code'),
+               secret: this.requireNonEmptyString(rawTotp.secret, 'totp.secret'),
+               uri: this.requireNonEmptyString(rawTotp.uri, 'totp.uri'),
+            },
+         }
       }
 
-      const data = await this.mfaRequest('/factors', accessToken, 'POST', payload)
-      const totp =
-         data.totp && typeof data.totp === 'object'
-            ? (data.totp as Record<string, unknown>)
-            : undefined
-
-      const webauthn =
-         data.webauthn && typeof data.webauthn === 'object'
-            ? (data.webauthn as Record<string, unknown>)
-            : undefined
-
       return {
-         id: String(data.id),
-         factorType: (data.type === 'webauthn' ? 'webauthn' : 'totp') as MfaFactorType,
+         id,
+         factorType,
          ...(typeof data.friendly_name === 'string' && { friendlyName: data.friendly_name }),
-         ...(totp && {
-            totp: {
-               qrCode: String(totp.qr_code || ''),
-               secret: String(totp.secret || ''),
-               uri: String(totp.uri || ''),
-            },
-         }),
-         ...(webauthn && { webauthn }),
       }
    }
 
    /**
     * Issues a GoTrue MFA challenge for a registered factor via `/auth/v1/factors/:id/challenge`.
+    * Translates neutral `WebAuthnChallengeOptionsInterface` into GoTrue's wire envelope and back.
     */
    public override async challengeMfa(
       accessToken: string,
       factorId: string,
-      options?: Record<string, unknown>
+      options?: MfaChallengeOptionsInterface
    ): Promise<MfaChallengeResultInterface> {
+      const requestBody: Record<string, unknown> = {}
+      if (options?.webauthn) {
+         const rpId = this.requireNonEmptyString(options.webauthn.rpId, 'webauthn.rpId')
+         requestBody.webauthn = {
+            rpId,
+            ...(options.webauthn.rpOrigins !== undefined && {
+               rpOrigins: options.webauthn.rpOrigins,
+            }),
+         }
+      }
+
       const data = await this.mfaRequest(
          `/factors/${encodeURIComponent(factorId)}/challenge`,
          accessToken,
          'POST',
-         options || {}
+         'challenge',
+         requestBody
       )
 
-      const webauthn =
-         data.webauthn && typeof data.webauthn === 'object'
-            ? (data.webauthn as Record<string, unknown>)
-            : undefined
+      const id = this.requireNonEmptyString(data.id, 'id')
+      const factorType = this.parseMfaFactorType(data.type)
+
+      let webauthn: MfaWebAuthnChallengePayloadInterface | undefined
+      if (factorType === 'webauthn') {
+         const rawWebAuthn =
+            data.webauthn && typeof data.webauthn === 'object'
+               ? (data.webauthn as Record<string, unknown>)
+               : null
+         if (!rawWebAuthn) {
+            throw new AuthenticationError(
+               'Invalid GoTrue MFA response: missing webauthn challenge payload.'
+            )
+         }
+
+         const ceremonyType = rawWebAuthn.type
+         if (ceremonyType !== 'create' && ceremonyType !== 'request') {
+            throw new AuthenticationError(
+               'Invalid GoTrue MFA response: unsupported webauthn ceremony type.'
+            )
+         }
+
+         const rawCredOptions = rawWebAuthn.credential_options
+         if (!rawCredOptions || typeof rawCredOptions !== 'object') {
+            throw new AuthenticationError(
+               'Invalid GoTrue MFA response: missing webauthn credential_options.'
+            )
+         }
+
+         const credRecord = rawCredOptions as Record<string, unknown>
+         const unwrapped =
+            credRecord.publicKey && typeof credRecord.publicKey === 'object'
+               ? (credRecord.publicKey as Record<string, unknown>)
+               : credRecord
+
+         if (ceremonyType === 'create') {
+            webauthn = {
+               type: 'create',
+               creationOptions: unwrapped as unknown as WebAuthnCreationOptionsInterface,
+            }
+         } else {
+            webauthn = {
+               type: 'request',
+               requestOptions: unwrapped as unknown as WebAuthnRequestOptionsInterface,
+            }
+         }
+      }
 
       return {
-         id: String(data.id),
-         factorType: (data.type === 'webauthn' ? 'webauthn' : 'totp') as MfaFactorType,
+         id,
+         factorType,
          ...(typeof data.expires_at === 'number' && { expiresAt: data.expires_at }),
          ...(webauthn && { webauthn }),
       }
    }
 
    /**
-    * Verifies a GoTrue MFA challenge via `/auth/v1/factors/:id/verify` and returns the elevated aal2 session.
+    * Verifies a GoTrue MFA challenge via `/auth/v1/factors/:id/verify`.
+    * Fails closed unless GoTrue returns a non-empty, validated JWT carrying `aal === 'aal2'`.
     */
    public override async verifyMfa(
       accessToken: string,
       params: MfaVerifyParamsInterface
    ): Promise<MfaVerificationResultInterface> {
-      const body: Record<string, unknown> = {
-         challenge_id: params.challengeId,
-         ...(params.code !== undefined && { code: params.code }),
-         ...(params.webauthn !== undefined && { webauthn: params.webauthn }),
+      const challengeId = this.requireNonEmptyString(params.challengeId, 'challengeId')
+      let body: Record<string, unknown>
+
+      if (params.factorType === 'totp') {
+         const code = this.requireNonEmptyString(params.code, 'code')
+         body = {
+            challenge_id: challengeId,
+            code,
+         }
+      } else {
+         const credential = params.credential
+         if (
+            !credential ||
+            typeof credential.id !== 'string' ||
+            typeof credential.rawId !== 'string' ||
+            credential.type !== 'public-key' ||
+            !credential.response ||
+            typeof credential.response.clientDataJSON !== 'string'
+         ) {
+            throw new AuthenticationError('Invalid WebAuthn credential response payload.')
+         }
+
+         const ceremonyType: 'create' | 'request' =
+            'attestationObject' in credential.response
+               ? 'create'
+               : 'authenticatorData' in credential.response
+                 ? 'request'
+                 : (() => {
+                      throw new AuthenticationError(
+                         'Unable to determine WebAuthn ceremony type from credential response.'
+                      )
+                   })()
+
+         body = {
+            challenge_id: challengeId,
+            webauthn: {
+               type: ceremonyType,
+               credential_response: credential,
+            },
+         }
       }
 
       const data = await this.mfaRequest(
          `/factors/${encodeURIComponent(params.factorId)}/verify`,
          accessToken,
          'POST',
+         'verify',
          body
       )
 
-      const newAccessToken = String(data.access_token || '')
-      const jwtPayload = this.decodeJwtPayload(newAccessToken)
-      const aal: MfaAssuranceLevel = jwtPayload?.aal === 'aal1' ? 'aal1' : 'aal2'
+      // Fail closed: require a non-empty access token verified by GoTrue with explicit aal === 'aal2'
+      const newAccessToken = this.requireNonEmptyString(data.access_token, 'access_token')
+      const verifiedUser = await this.getAuthToken(newAccessToken)
+      if (verifiedUser?.aal !== 'aal2') {
+         throw new AuthenticationError('MFA verification did not produce a valid aal2 session.')
+      }
 
       const user =
          data.user && typeof data.user === 'object'
@@ -485,7 +654,7 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
          accessToken: newAccessToken,
          ...(typeof data.refresh_token === 'string' && { refreshToken: data.refresh_token }),
          ...(typeof data.expires_in === 'number' && { expiresIn: data.expires_in }),
-         aal,
+         aal: 'aal2',
          ...(user && { user }),
       }
    }
@@ -497,21 +666,26 @@ export class SupabaseAuthAdapter extends AbstractAuthAdapter {
       await this.mfaRequest(
          `/factors/${encodeURIComponent(factorId)}`,
          accessToken,
-         'DELETE'
+         'DELETE',
+         'unenroll'
       )
    }
 
    /**
-    * Resolves current and next Authenticator Assurance Level (`aal1` / `aal2`) for an access token.
+    * Resolves current and next Authenticator Assurance Level (`aal1` / `aal2`) for a validated token.
+    * Computes `nextLevel` across all raw GoTrue verified factors (matching supabase-js behavior).
     */
    public override async getSessionAal(
       accessToken: string
    ): Promise<MfaSessionAssuranceInterface> {
-      const factors = await this.listMfaFactors(accessToken)
-      const payload = this.decodeJwtPayload(accessToken)
+      const user = await this.getAuthToken(accessToken)
+      const rawFactors = Array.isArray(user.factors) ? user.factors : []
+      const payload = this.extractValidatedJwtClaims(accessToken)
       const currentLevel: MfaAssuranceLevel | null =
          payload?.aal === 'aal1' || payload?.aal === 'aal2' ? payload.aal : null
-      const hasVerifiedFactor = factors.some((factor) => factor.status === 'verified')
+      const hasVerifiedFactor = rawFactors.some(
+         (factor: Record<string, unknown>) => factor.status === 'verified'
+      )
       const nextLevel: MfaAssuranceLevel | null = hasVerifiedFactor ? 'aal2' : currentLevel
 
       const rawAmr = Array.isArray(payload?.amr) ? payload.amr : undefined

@@ -41,7 +41,8 @@ All package modifications must align with workspace topological rules and compil
 To support native Bun and Deno environments, Quatrain distributes both `dist/` and raw `src/` files. We must prevent test bloat in published packages.
 
 - **Co-locate Unit Tests:** Keep unit tests (`*.test.ts` or `*.spec.ts`) directly next to their implementation source files inside the `src/` directory (e.g. `src/MyService.test.ts`).
-- **Group Integration Tests:** Group integration or end-to-end tests in dedicated directories outside `src/` (such as `tests/` or `__tests__/` at the package root level).
+- **Suites spanning several files or needing a real backend** live in `src/__test__/` (e.g. `packages/backend-postgres/src/__test__/Session.test.ts`). Follow the layout the package already uses; see [knowledge/methodology/tdd-and-test-co-location.md](../knowledge/methodology/tdd-and-test-co-location.md).
+- **Run tests from the repository root** with jest (`yarn jest packages/<name>`), which maps `@quatrain/*` to the sources.
 - **Exclude Tests on Publish:** Every package MUST explicitly exclude test files, configurations, and mocks from the published registry bundle using `package.json` files whitelist and `.npmignore`:
   ```ignore
   # .npmignore
@@ -119,30 +120,24 @@ flowchart TD
 ```
 
 ### Source of Authority
-`git.qtrn.io/Quatrain/Core` is the source of authority (git remote `sovereign`). `github.com/Quatrain/Core` is a read-only push mirror refreshed on every push: never push, open issues or open pull requests there. The `gh` CLI does not apply; use the Forgejo API with a personal access token (`write:issue`, `write:repository`).
+`git.qtrn.io/Quatrain/Core` is the source of authority. `github.com/Quatrain/Core` is a read-only push mirror refreshed on every push: never push, open issues or open pull requests there. All forge work goes through the `tycho forge` CLI (install and commands in [AGENTS.md](../AGENTS.md)); never call the forge API with `curl` and never use `gh`.
 
 ### Protocol Summary:
 1. **Integration Branch (`develop`):** The default branch for active integration, tests, and preview releases.
 2. **Branching:** Feature and bugfix branches must branch out strictly from `develop`:
    ```bash
-   git checkout develop && git pull sovereign develop
-   git checkout -b feat/<issue-number>-<short-description>
+   tycho forge checkout develop && tycho forge pull origin develop
+   tycho forge checkout -b feat/<issue-number>-<short-description>
    ```
-3. **Issues & Pull Requests:** Create them on Forgejo; PRs target `develop` and close their issue:
+3. **Issues & Pull Requests:** Create them on the forge with `tycho forge`; PRs target `develop` and close their issue:
    ```bash
-   API=https://git.qtrn.io/api/v1/repos/Quatrain/Core
-   AUTH="Authorization: token $FORGEJO_TOKEN"
    # Issue
-   jq -n --arg t "feat(x): ..." --arg b "..." '{title:$t, body:$b}' \
-     | curl -s -H "$AUTH" -H 'Content-Type: application/json' -X POST "$API/issues" -d @-
+   tycho forge issue create --title "feat(x): ..." --body-file issue.md
    # Pull request
-   git push -u sovereign feat/<branch>
-   jq -n --arg t "feat(x): ..." --arg b "Closes #<issue-number>" \
-     '{title:$t, body:$b, head:"feat/<branch>", base:"develop"}' \
-     | curl -s -H "$AUTH" -H 'Content-Type: application/json' -X POST "$API/pulls" -d @-
+   tycho forge push -u origin feat/<branch>
+   tycho forge pr create --draft --base develop --title "feat(x): ..." --body "Closes #<issue-number>"
    ```
 4. **Production Releases (`develop` $\to$ `main`):** Formal release PRs merge from `develop` into `main` with annotated SemVer tags.
 5. **npm Publication:** Forgejo Actions (`.forgejo/workflows/ci.yaml`, job `publish`) runs `bin/publish_all.js` after a green CI: pushes to `develop` publish changed packages under the `beta` dist-tag, pushes to `main` publish `latest`. Version bumps are committed back with `[skip ci]`. The repository secret `NPM_TOKEN` must be set.
 6. **Release Tags:** Packages are versioned independently, so a release from `main` is tagged per package. After publication, the same job runs `bin/tag_released_packages.js`, which creates one annotated tag `@quatrain/<package>@<version>` for each package whose version changed in the release commit. Beta versions published from `develop` are not tagged, and no tag covers the monorepo as a whole.
 7. **Build Cache:** The `ci` job uses a Turborepo remote cache when the runners of the forge give its settings to the jobs (`TURBO_API`, `TURBO_TEAM`, `TURBO_TOKEN`, `TURBO_REMOTE_CACHE_SIGNATURE_KEY`); the repository holds no variable or secret for it, and without these settings it builds everything. Artifacts are signed (`remoteCache.signature` in `turbo.json`). Only pushes to `develop` and `main` write to the cache, other refs read it, and the `publish` job disables it (`TURBO_CACHE: local:rw`).
-

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "generated_by": "hand (tycho knowledge compose not available yet)",
+  "sources": [
+    {
+      "name": "agents-okf",
+      "source": "https://git.qtrn.io/crapougnax/AGENTS.okf",
+      "ref": "v1.3.0-preview.1",
+      "commit": "7ba0eba34a7765cba282de3e5029c93f21eb05d0",
+      "path": "content",
+      "tree": "20d5a7042812f6e05d31d4feb5d3c964214d138c",
+      "units": 50,
+      "overridden": {
+        "architecture/structured-logging": "sha256:faad4644ef23688109f0053bef0b478544d5e7b31539b69ab1aaf5e574010437",
+        "methodology/documentation-and-jsdoc": "sha256:9783968c6708cbdff894429b6476ec1977e5cb60b5603fe45dbf7e43026f3ca0",
+        "methodology/tdd-and-test-co-location": "sha256:60b5547d23fb53c8fb34451b3bb666dc1c699e2914d2614e92e189b9a5442211"
+      }
+    }
+  ]
+}

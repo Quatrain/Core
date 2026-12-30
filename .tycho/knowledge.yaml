@@ -1,0 +1,33 @@
+# Knowledge composition manifest (tycho knowledge, tycho/modules#150).
+# The effective agent rule set of this repository is the generic base below,
+# composed with the units authored in ./knowledge (the last layer).
+# Until `tycho knowledge compose` exists, the root AGENTS.md is written by hand
+# from this manifest; `tycho knowledge check` will later fail when it drifts.
+version: 1
+
+extends:
+  - name: agents-okf
+    description: Generic engineering rules (OKF)
+    source: https://git.qtrn.io/crapougnax/AGENTS.okf
+    path: content
+    ref: v1.3.0-preview.1        # pinned tag; resolved commit in knowledge.lock.json
+
+local:
+  path: knowledge
+  namespace: quatrain-core       # ids of new units: quatrain-core/<file without .md>
+
+# A local unit with the id of an inherited unit must declare its mode here.
+overrides:
+  - id: architecture/structured-logging
+    mode: extend
+    file: knowledge/architecture/structured-logging.md
+  - id: methodology/documentation-and-jsdoc
+    mode: extend
+    file: knowledge/methodology/documentation-and-jsdoc.md
+  - id: methodology/tdd-and-test-co-location
+    mode: extend
+    file: knowledge/methodology/tdd-and-test-co-location.md
+
+output:
+  agents_md: AGENTS.md
+  build: .tycho/build/knowledge

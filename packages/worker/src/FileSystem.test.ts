@@ -43,7 +43,8 @@ jest.mock('@quatrain/log', () => {
          ERROR: 3,
          WARN: 2
       },
-      DefaultLoggerAdapter: jest.fn().mockImplementation(() => dummyLoggerInstance)
+      DefaultLoggerAdapter: jest.fn().mockImplementation(() => dummyLoggerInstance),
+      getEnvLogLevel: (fallback: number) => fallback,
    }
 })
 

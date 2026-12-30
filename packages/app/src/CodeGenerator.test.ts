@@ -122,4 +122,42 @@ describe('CodeGenerator', () => {
       expect(packageCode).toContain('@quatrain/auth-oidc')
       expect(packageCode).toContain('@quatrain/backend-postgres')
    })
+
+   it('should pin @quatrain/backend-migrations to ^1.1.6 while keeping @quatrain/core on the generator tag', () => {
+      const mockConfig = {
+         name: 'TestApp',
+         authMode: 'basic',
+         backend: {
+            adapter: 'SQLiteAdapter'
+         },
+         models: [
+            {
+               name: 'Book',
+               collectionName: 'books',
+               properties: [
+                  { name: 'title', type: 'StringProperty', mandatory: true, htmlType: 'text' },
+                  { name: 'price', type: 'NumberProperty', mandatory: false }
+               ]
+            }
+         ],
+         widgets: [
+            {
+               modelName: 'Book',
+               widgetType: 'form',
+               layout: [
+                  { type: 'field', name: 'title' },
+                  { type: 'group', fields: ['price'] }
+               ]
+            }
+         ]
+      }
+
+      CodeGenerator.generate(mockConfig, targetTestDir)
+
+      const generatedPackageJson = JSON.parse(
+         fs.readFileSync(path.join(targetTestDir, 'package.json'), 'utf8')
+      )
+      expect(generatedPackageJson.dependencies['@quatrain/backend-migrations']).toBe('^1.1.6')
+      expect(generatedPackageJson.dependencies['@quatrain/core']).toBe('beta')
+   })
 })

@@ -1,6 +1,6 @@
 {
   "name": "@quatrain/worker",
-  "version": "1.2.15",
+  "version": "1.2.16-beta.0",
   "description": "Container Worker helpers",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

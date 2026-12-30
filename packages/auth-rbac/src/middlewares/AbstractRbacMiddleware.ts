@@ -1,5 +1,11 @@
 import { RbacPolicyEngine } from '../engine/RbacPolicyEngine'
-import type { RbacUserContext, RbacAction, HttpMethod, RbacRequestContext } from '../types'
+import type {
+  RbacUserContext,
+  RbacAction,
+  HttpMethod,
+  FieldWriteOperation,
+  RbacRequestContext
+} from '../types'
 
 /**
  * Abstract base class for framework-specific RBAC middlewares (Express, Astro, etc.).
@@ -57,14 +63,26 @@ export abstract class AbstractRbacMiddleware<TRequest = any, TResponse = any, TN
         this.engine.canAccessRoute(activeUser, uri, action),
       getFieldMode: (entity: string, property: string) =>
         this.engine.getFieldAccess(activeUser, entity, property),
-      isFieldEditable: (entity: string, property: string) =>
-        this.engine.getFieldAccess(activeUser, entity, property) === 'readwrite',
+      isFieldEditable: (
+        entity: string,
+        property: string,
+        operation: FieldWriteOperation = 'update'
+      ) => this.engine.isFieldWritable(activeUser, entity, property, operation),
+      isFieldProtected: (entity: string, property: string) =>
+        this.engine.isFieldProtected(activeUser, entity, property),
       isFieldVisible: (entity: string, property: string) =>
-        this.engine.getFieldAccess(activeUser, entity, property) !== 'hidden',
+        this.engine.isFieldVisible(activeUser, entity, property),
       sanitizeRead: <T extends Record<string, any>>(entity: string, data: T) =>
         this.engine.sanitizeRead(activeUser, entity, data),
-      sanitizeWrite: <T extends Record<string, any>>(entity: string, data: T) =>
-        this.engine.sanitizeWrite(activeUser, entity, data)
+      sanitizeWrite: <T extends Record<string, any>>(
+        entity: string,
+        data: T,
+        operation: FieldWriteOperation = 'update'
+      ) => this.engine.sanitizeWrite(activeUser, entity, data, operation),
+      sanitizeCreate: <T extends Record<string, any>>(entity: string, data: T) =>
+        this.engine.sanitizeCreate(activeUser, entity, data),
+      sanitizeUpdate: <T extends Record<string, any>>(entity: string, data: T) =>
+        this.engine.sanitizeUpdate(activeUser, entity, data)
     }
   }
 }

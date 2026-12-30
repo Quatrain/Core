@@ -1,42 +1,19 @@
-# Quatrain Core - Gemini Agent Guidelines & Instruction Pointer
+# Quatrain Core - Gemini agent pointer
 
-> [!NOTE]
-> **Updated:** May 23, 2026 | **Engine:** Gemini 3.5 Flash (High) | **License:** AGPL-v3
+This repository's agent instructions live in **[AGENTS.md](./AGENTS.md)**: read it first and
+follow it. It routes to the generic rules (AGENTS.okf, pinned in `.tycho/knowledge.lock.json`) and
+to the Core rules in [`knowledge/`](./knowledge/index.md).
 
-This document serves as the dedicated instruction and guidelines pointer specifically tailored for the Gemini AI Coding Agent.
+- Building an application **with** Quatrain: [guidelines/AGENTS.md](./guidelines/AGENTS.md).
+- Changing the Core monorepo itself: [AGENTS.md](./AGENTS.md), then
+  [guidelines/CONTRIBUTING_AGENTS.md](./guidelines/CONTRIBUTING_AGENTS.md) for compilation,
+  SonarQube rules, publication and release tags.
+- Branches start from `develop`; pull requests target `develop` on `git.qtrn.io/Quatrain/Core`.
+  `github.com/Quatrain/Core` is a read-only mirror: never open issues or pull requests there.
+- Forge work (issues, pull requests, CI) goes through `tycho forge`, never `curl` against the forge
+  API and never `gh` (see AGENTS.md).
 
-When executing tasks or responding to requests in this repository, you MUST load and comply with the following instructions:
+## Strict TypeScript
 
----
-
-## 🧭 Guidelines & Instruction Paths
-
-### 1. Building Applications with Quatrain
-If the task is to construct or design application schemas, models, repositories, and business features **using** the Quatrain ecosystem, follow the guidelines in:
-👉 [AGENTS.md (Application Development Guidelines)](./guidelines/AGENTS.md)
-
-### 2. Modifying Quatrain Core Codebase
-If the task requires editing, refactoring, fixing, or extending the packages, monorepo workspaces, containers, or CI/CD pipelines of the **Quatrain Core repository itself**, follow the strict guidelines in:
-👉 [CONTRIBUTING_AGENTS.md (Monorepo Contributing Guidelines)](./guidelines/CONTRIBUTING_AGENTS.md)
-
-### 3. GitFlow Lifecycle & Pull Requests
-All contributions follow the GitFlow lifecycle defined in [AGENTS.okf](https://git.qtrn.io/crapougnax/AGENTS.okf/src/branch/main/content/workflow/gitflow-protocol.md):
-- Active integration branch: `develop`
-- Branching: `feat/<issue-id>-<description>` or `fix/<issue-id>-<description>` strictly from `develop`
-- Source of authority: `git.qtrn.io/Quatrain/Core` (git remote `sovereign`). `github.com/Quatrain/Core` is a read-only push mirror: never open issues or PRs there.
-- Pull Requests: Target `develop` on Forgejo (see [CONTRIBUTING_AGENTS.md](./guidelines/CONTRIBUTING_AGENTS.md) for the API calls)
-
----
-
-## 👤 Personal Rules & Custom Settings
-
-In addition to the framework-level guidelines, you MUST adhere to the user's personal coding preferences, custom shortcuts, and general development rules published in:
-👉 [AGENTS.okf Knowledge Base](https://git.qtrn.io/crapougnax/AGENTS.okf/src/branch/main/content/index.md) | [GitHub Repository](https://github.com/crapougnax/AGENTS.okf)
-
-
----
-
-## 🛑 Strict TypeScript & Code Quality Rules
-
-- **No `as any` Type Bypasses**: Never use `as any`, `@ts-ignore`, `@ts-nocheck`, or type assertion shortcuts to silence TypeScript errors. Always construct fully compliant, strongly-typed objects that satisfy the target interfaces and schemas.
-
+- No `as any`, `@ts-ignore`, `@ts-nocheck` or assertion shortcuts to silence TypeScript errors:
+  build objects that satisfy the target interfaces.

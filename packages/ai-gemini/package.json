@@ -1,6 +1,6 @@
 {
   "name": "@quatrain/ai-gemini",
-  "version": "1.1.8",
+  "version": "1.1.9-beta.0",
   "license": "AGPL-3.0-only",
   "description": "AI adapter for Google Gemini",
   "main": "dist/index.js",
@@ -20,7 +20,7 @@
   },
   "author": "Quatrain Développement SAS <developers@quatrain.com>",
   "dependencies": {
-    "@google/genai": "latest",
+    "@google/genai": "^2.18.0",
     "@quatrain/ai": "workspace:*",
     "@quatrain/core": "workspace:*"
   },

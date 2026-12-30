@@ -1853,9 +1853,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@google/genai@npm:latest":
-  version: 1.50.1
-  resolution: "@google/genai@npm:1.50.1"
+"@google/genai@npm:^2.18.0":
+  version: 2.32.0
+  resolution: "@google/genai@npm:2.32.0"
   dependencies:
     google-auth-library: "npm:^10.3.0"
     p-retry: "npm:^4.6.2"
@@ -1866,7 +1866,7 @@ __metadata:
   peerDependenciesMeta:
     "@modelcontextprotocol/sdk":
       optional: true
-  checksum: 10c0/62339112b5de5259f8363812ed7c8204b439c267931a912844ceb3d6f5f50e4d54f056e57b3d48b32e1f7711c19c678d5017f9124e41bba51b3e447b23283e8f
+  checksum: 10c0/4cdd7e8992498177d123259b0df292d8a72fb7b0c6d0fa180e7329ae616491396eba6da768a7c1de08a3a1a218e6294c65640a0d80991d75d0a81cc1831e57e5
   languageName: node
   linkType: hard
 
@@ -2575,6 +2575,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@noble/hashes@npm:^1.8.0":
+  version: 1.8.2
+  resolution: "@noble/hashes@npm:1.8.2"
+  checksum: 10c0/4031b072e48cc552a676eacc11a353a929b86860a988cbb88b6f72804a2c8efcf607f02a4e7991e5af6ad7d387f067c87f7174c8cce3a0346e82f1d7c22e5a2a
+  languageName: node
+  linkType: hard
+
 "@nodable/entities@npm:^2.1.0":
   version: 2.1.0
   resolution: "@nodable/entities@npm:2.1.0"
@@ -2881,7 +2888,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@quatrain/ai-gemini@workspace:packages/ai-gemini"
   dependencies:
-    "@google/genai": "npm:latest"
+    "@google/genai": "npm:^2.18.0"
     "@quatrain/ai": "workspace:*"
     "@quatrain/core": "workspace:*"
     "@tsconfig/recommended": "npm:^1.0.1"
@@ -3246,6 +3253,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@quatrain/backend-migrations@workspace:packages/backend-migrations"
   dependencies:
+    "@noble/hashes": "npm:^1.8.0"
     "@quatrain/backend": "workspace:*"
     "@quatrain/core": "workspace:*"
     typescript: "npm:^5.2.2"
@@ -3827,6 +3835,22 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@quatrain/okf-content@workspace:packages/okf-content":
+  version: 0.0.0-use.local
+  resolution: "@quatrain/okf-content@workspace:packages/okf-content"
+  dependencies:
+    "@noble/hashes": "npm:^1.8.0"
+    "@quatrain/okf": "workspace:*"
+    "@tsconfig/recommended": "npm:^1.0.1"
+    "@types/jest": "npm:^29.5.12"
+    "@types/node": "npm:^22.10.1"
+    jest: "npm:^29.7.0"
+    ts-jest: "npm:^29.4.6"
+    typescript: "npm:^5.2.2"
+    yaml: "npm:^2.4.0"
+  languageName: unknown
+  linkType: soft
+
 "@quatrain/okf-ingest-catalog@workspace:packages/okf-ingest-catalog":
   version: 0.0.0-use.local
   resolution: "@quatrain/okf-ingest-catalog@workspace:packages/okf-ingest-catalog"
@@ -3866,11 +3890,12 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@quatrain/okf@workspace:packages/okf":
+"@quatrain/okf@workspace:*, @quatrain/okf@workspace:packages/okf":
   version: 0.0.0-use.local
   resolution: "@quatrain/okf@workspace:packages/okf"
   dependencies:
     "@quatrain/backend": "workspace:*"
+    "@quatrain/core": "workspace:*"
     "@quatrain/log": "workspace:*"
     "@quatrain/storage": "workspace:*"
     "@quatrain/types": "workspace:*"

@@ -139,7 +139,8 @@ ${layoutCode}         {/* --- Fin du layout --- */}
             "@quatrain/api": targetNpmTag,
             "@quatrain/api-server": targetNpmTag,
             "@quatrain/api-server-express": targetNpmTag,
-            "@quatrain/backend-migrations": targetNpmTag
+            // generated apps use the v1 MigrationManager; v2 needs a SQLite target (#130)
+            "@quatrain/backend-migrations": "^1.1.6"
          } as Record<string, string>
       }
 

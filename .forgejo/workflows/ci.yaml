@@ -35,6 +35,9 @@ jobs:
         # Core is generic: see bin/check_forbidden_terms.js. The list holds hashes only.
         run: node bin/check_forbidden_terms.js
 
+      - name: Package map is up to date
+        run: node bin/package_map.js --check
+
       - name: Show the toolchain
         run: |
           echo "ci-base ${CI_BASE_VERSION}, user $(id -un)"

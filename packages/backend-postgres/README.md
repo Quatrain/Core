@@ -35,6 +35,29 @@ This means:
 - The adapter returns them as `2026-02-06T08:24:06.034Z` for proper parsing
 - Frontend applications can then convert to the user's local timezone for display
 
+## Dedicated Sessions (`withSession`)
+
+Use `adapter.withSession(fn)` when a unit of work needs a single pinned PostgreSQL connection across multiple statements (such as explicit multi-step transactions, temporary tables, or session-level advisory locks):
+
+```typescript
+const count = await adapter.withSession(async (session) => {
+   await session.query('BEGIN')
+   await session.query('INSERT INTO widgets (name) VALUES ($1)', ['acme-widget'])
+   await session.query('COMMIT')
+   const res = await session.query('SELECT COUNT(*)::int AS count FROM widgets')
+   return res.rows[0].count
+})
+```
+
+- If `config.sessionSettings` is configured, its settings are applied once at session start.
+- Session settings are a snapshot taken at session start; a query rejects if the provider's result changes during the session (open a new session per owner).
+- After the callback finishes (whether it resolves or throws), the adapter runs `ROLLBACK` and `DISCARD ALL` before returning the connection to the pool (or destroys the connection if cleanup fails).
+- `DISCARD ALL` at the end releases session advisory locks, so an abandoned lock never stays in the pool.
+- Await every `session.query`: a query not awaited before the callback returns can race the cleanup.
+- Nested `withSession` calls take another pool connection: with a small `max`, nesting can exhaust the pool until acquisition times out.
+- A connection error during the session marks it broken; the connection is destroyed, never returned to the pool.
+- Calling `session.query` after the callback has settled rejects with a `BackendError`.
+
 ## Row isolation (multi-tenant data)
 
 The adapter can restrict each statement to the rows of one owner — typically a tenant — with

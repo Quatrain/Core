@@ -1,0 +1,9 @@
+@quatrain/okf-content
+Copyright Quatrain Développement SAS. Licensed under AGPL-3.0-only.
+
+This package contains code ported from the Open Knowledge Format reference tooling:
+  https://github.com/open-knowledge-format/open-knowledge-format
+  skills/okf-generate/scripts/validate.py at commit 527e81aff55992be21507e97004286789126f88c
+Copyright the Open Knowledge Format authors. Licensed under the Apache License, Version 2.0:
+  https://www.apache.org/licenses/LICENSE-2.0
+Ported files carry a header naming their upstream origin.

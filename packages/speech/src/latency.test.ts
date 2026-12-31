@@ -113,4 +113,25 @@ describe('withLatency', () => {
          endOfSpeechToFinalMs: 150,
       })
    })
+
+   it('returns promises from wrapped async onPartial and onFinal callbacks', () => {
+      let time = 10
+      const tracker = createLatencyTracker(() => time)
+      const partialPromise = Promise.resolve()
+      const finalPromise = Promise.resolve()
+
+      const wrapped = withLatency(
+         {
+            onPartial: () => partialPromise,
+            onFinal: () => finalPromise,
+         },
+         tracker,
+      )
+
+      time = 25
+      expect(wrapped.onPartial?.('hi')).toBe(partialPromise)
+      time = 40
+      expect(wrapped.onFinal?.('hi')).toBe(finalPromise)
+      expect(tracker.snapshot().firstPartialAt).toBe(25)
+   })
 })

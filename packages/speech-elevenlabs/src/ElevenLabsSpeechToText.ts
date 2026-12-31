@@ -12,6 +12,17 @@ const DEFAULT_BASE_URL = 'wss://api.elevenlabs.io'
 const DEFAULT_MAX_BUFFERED_BYTES = 1_048_576
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 const TEXT_ENCODER = new TextEncoder()
+const EMPTY_AUDIO_FRAME = JSON.stringify({
+   message_type: 'input_audio_chunk',
+   audio_base_64: '',
+})
+const EMPTY_AUDIO_FRAME_BYTES = TEXT_ENCODER.encode(EMPTY_AUDIO_FRAME).byteLength
+const COMMIT_FRAME = JSON.stringify({
+   message_type: 'input_audio_chunk',
+   audio_base_64: '',
+   commit: true,
+})
+const COMMIT_FRAME_BYTES = TEXT_ENCODER.encode(COMMIT_FRAME).byteLength
 const KNOWN_NON_ERROR_MESSAGE_TYPES = new Set<string>([
    'eager_end_of_turn',
    'turn_resumed',
@@ -23,6 +34,7 @@ const KNOWN_NON_ERROR_MESSAGE_TYPES = new Set<string>([
 interface MappedProviderErrorInterface {
    code: SpeechToTextErrorCode
    message: string
+   terminal: boolean
 }
 
 interface QueuedFrameInterface {
@@ -31,26 +43,26 @@ interface QueuedFrameInterface {
 }
 
 const KNOWN_ERROR_TYPES = new Map<string, MappedProviderErrorInterface>([
-   ['auth_error', { code: 'auth', message: 'ElevenLabs auth_error' }],
-   ['unaccepted_terms', { code: 'auth', message: 'ElevenLabs unaccepted_terms' }],
-   ['quota_exceeded', { code: 'quota', message: 'ElevenLabs quota_exceeded' }],
-   ['rate_limited', { code: 'rate_limited', message: 'ElevenLabs rate_limited' }],
-   ['throttled', { code: 'rate_limited', message: 'ElevenLabs throttled' }],
-   ['resource_exhausted', { code: 'rate_limited', message: 'ElevenLabs resource_exhausted' }],
-   ['queue_overflow', { code: 'rate_limited', message: 'ElevenLabs queue_overflow' }],
-   ['commit_throttled', { code: 'rate_limited', message: 'ElevenLabs commit_throttled' }],
-   ['input_error', { code: 'input', message: 'ElevenLabs input_error' }],
-   ['chunk_size_exceeded', { code: 'input', message: 'ElevenLabs chunk_size_exceeded' }],
-   ['insufficient_audio_activity', { code: 'input', message: 'ElevenLabs insufficient_audio_activity' }],
-   ['session_time_limit_exceeded', { code: 'provider', message: 'ElevenLabs session_time_limit_exceeded' }],
-   ['error', { code: 'provider', message: 'ElevenLabs error' }],
-   ['transcriber_error', { code: 'provider', message: 'ElevenLabs transcriber_error' }],
+   ['auth_error', { code: 'auth', message: 'ElevenLabs auth_error', terminal: true }],
+   ['unaccepted_terms', { code: 'auth', message: 'ElevenLabs unaccepted_terms', terminal: true }],
+   ['quota_exceeded', { code: 'quota', message: 'ElevenLabs quota_exceeded', terminal: true }],
+   ['rate_limited', { code: 'rate_limited', message: 'ElevenLabs rate_limited', terminal: false }],
+   ['throttled', { code: 'rate_limited', message: 'ElevenLabs throttled', terminal: false }],
+   ['resource_exhausted', { code: 'rate_limited', message: 'ElevenLabs resource_exhausted', terminal: false }],
+   ['queue_overflow', { code: 'rate_limited', message: 'ElevenLabs queue_overflow', terminal: false }],
+   ['commit_throttled', { code: 'rate_limited', message: 'ElevenLabs commit_throttled', terminal: false }],
+   ['input_error', { code: 'input', message: 'ElevenLabs input_error', terminal: false }],
+   ['chunk_size_exceeded', { code: 'input', message: 'ElevenLabs chunk_size_exceeded', terminal: false }],
+   ['insufficient_audio_activity', { code: 'input', message: 'ElevenLabs insufficient_audio_activity', terminal: false }],
+   ['session_time_limit_exceeded', { code: 'provider', message: 'ElevenLabs session_time_limit_exceeded', terminal: true }],
+   ['error', { code: 'provider', message: 'ElevenLabs error', terminal: false }],
+   ['transcriber_error', { code: 'provider', message: 'ElevenLabs transcriber_error', terminal: false }],
 ])
 
 /** Minimal WebSocket subset compatible with both browser `WebSocket` and Node `ws`. */
 export interface WebSocketLike {
-   /** Optional number of bytes queued by the transport but not yet transmitted. */
-   readonly bufferedAmount?: number
+   /** Number of bytes queued by the transport but not yet transmitted. */
+   readonly bufferedAmount: number
    /** Sends a UTF-8 text frame. */
    send(data: string): void
    /** Closes the underlying WebSocket connection. */
@@ -80,7 +92,7 @@ export interface ElevenLabsSpeechToTextOptionsInterface {
    modelId?: string
    /** WebSocket API origin (defaults to `'wss://api.elevenlabs.io'`). */
    baseUrl?: string
-   /** Maximum pending encoded frame bytes before `sendAudio` or `endUtterance` rejects with `'rate_limited'` (defaults to `1_048_576`). */
+   /** Maximum pending encoded frame bytes before `sendAudio` or `endUtterance` rejects with `'backpressure'` (defaults to `1_048_576`). */
    maxBufferedBytes?: number
 }
 
@@ -116,6 +128,19 @@ export function encodeBase64(bytes: Uint8Array): string {
  */
 function isRecord(value: unknown): value is Record<string, unknown> {
    return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * Type guard verifying that a value is a Promise-like thenable.
+ *
+ * @param value - Unknown return value from a consumer callback.
+ * @returns `true` when `value` exposes a callable `.then` method.
+ */
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+      return false
+   }
+   return 'then' in value && typeof value.then === 'function'
 }
 
 /**
@@ -155,18 +180,19 @@ function mapElevenLabsError(
       return known
    }
    if (messageType.startsWith('commit_throttled')) {
-      return { code: 'rate_limited', message: 'ElevenLabs commit_throttled' }
+      return { code: 'rate_limited', message: 'ElevenLabs commit_throttled', terminal: false }
    }
    if (messageType.includes('error') || typeof frame.error === 'string' || isRecord(frame.error)) {
-      return { code: 'provider', message: 'ElevenLabs provider error' }
+      return { code: 'provider', message: 'ElevenLabs provider error', terminal: false }
    }
    return null
 }
 
 /**
  * Streaming speech-to-text adapter for ElevenLabs Scribe v2 Realtime WebSocket API.
- * Supports server-side authentication via `apiKey` (`xi-api-key` header) and browser-side
- * authentication via single-use `token` query parameter.
+ * Supports server-side authentication via `apiKey` (`xi-api-key` header, reusable across any
+ * number of sessions) and browser-side authentication via a single-use `token` query parameter
+ * (one session per provider instance; create a new provider per token).
  */
 export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
    /** Stable provider identifier. */
@@ -178,6 +204,7 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
    private readonly modelId: string
    private readonly baseUrl: string
    private readonly maxBufferedBytes: number
+   private tokenUsed = false
 
    /**
     * Creates an ElevenLabs realtime speech-to-text provider.
@@ -208,12 +235,21 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
 
    /**
     * Opens a realtime streaming transcription session over WebSocket.
+    * In `token` mode, throws {@link SpeechToTextError} with code `'auth'` synchronously on a second
+    * call without invoking `webSocketFactory` (create a new provider per single-use token).
     *
     * @param options - Audio sample rate, optional locale, and commit strategy.
     * @param events - Lifecycle and transcript callbacks.
     * @returns The active transcription session.
     */
    open(options: SpeechToTextOptionsInterface, events: SpeechToTextEventsInterface): SpeechToTextSessionInterface {
+      if (this.token !== undefined) {
+         if (this.tokenUsed) {
+            throw new SpeechToTextError('auth', 'ElevenLabs token already used')
+         }
+         this.tokenUsed = true
+      }
+
       const params = new URLSearchParams()
       params.set('model_id', this.modelId)
       params.set('audio_format', `pcm_${options.sampleRate}`)
@@ -236,26 +272,23 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
       let closeEmitted = false
       let socketCloseAttempted = false
       let malformedErrorEmitted = false
-      let transportOrProviderErrorReported = false
       let queuedBytes = 0
       const queue: QueuedFrameInterface[] = []
 
-      const invokeCallback = (callback: (() => void) | undefined): void => {
+      const invokeCallback = (callback: (() => void | PromiseLike<void>) | undefined): void => {
          if (!callback) {
             return
          }
          try {
-            callback()
+            const result: unknown = callback()
+            if (isThenable(result)) {
+               result.then(undefined, () => {
+                  // Consumer callback rejections must not surface as unhandled rejections or break adapter state.
+               })
+            }
          } catch {
             // Consumer callback failures must not break adapter state.
          }
-      }
-
-      const reportError = (error: SpeechToTextError): void => {
-         if (error.code === 'transport' || error.code === 'provider') {
-            transportOrProviderErrorReported = true
-         }
-         invokeCallback(() => events.onError?.(error))
       }
 
       const emitClose = (): void => {
@@ -264,7 +297,7 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
          queuedBytes = 0
          if (!closeEmitted) {
             closeEmitted = true
-            invokeCallback(events.onClose)
+            invokeCallback(() => events.onClose?.())
          }
       }
 
@@ -273,8 +306,15 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
          socket = this.webSocketFactory(url, headers)
       } catch {
          closed = true
+         let userClosed = false
          queueMicrotask(() => {
-            reportError(new SpeechToTextError('transport', 'ElevenLabs transport failure'))
+            if (!userClosed) {
+               invokeCallback(() =>
+                  events.onError?.(
+                     new SpeechToTextError('transport', 'ElevenLabs transport failure', { terminal: true }),
+                  ),
+               )
+            }
             emitClose()
          })
          return {
@@ -285,17 +325,24 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
                // Session failed to open and is already closed.
             },
             close(): void {
-               // Session failed to open and is already closed.
+               userClosed = true
+               emitClose()
             },
          }
       }
 
       const pendingBytes = (): number => {
-         const transportBytes = opened && typeof socket.bufferedAmount === 'number' ? socket.bufferedAmount : 0
+         if (!opened) {
+            return queuedBytes
+         }
+         const transportBytes = socket.bufferedAmount
+         if (typeof transportBytes !== 'number' || !Number.isFinite(transportBytes) || transportBytes < 0) {
+            return Number.POSITIVE_INFINITY
+         }
          return queuedBytes + transportBytes
       }
 
-      const safeCloseSocket = (): void => {
+      const safeCloseSocket = (suppressError: boolean): void => {
          if (socketCloseAttempted) {
             return
          }
@@ -303,46 +350,34 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
          try {
             socket.close()
          } catch {
-            if (!transportOrProviderErrorReported && !closeEmitted) {
-               reportError(new SpeechToTextError('transport', 'ElevenLabs transport failure'))
+            if (!suppressError && !closeEmitted) {
+               invokeCallback(() =>
+                  events.onError?.(
+                     new SpeechToTextError('transport', 'ElevenLabs transport failure', { terminal: true }),
+                  ),
+               )
             }
          }
       }
 
-      const handleSendFailure = (): void => {
+      const terminateWithError = (code: SpeechToTextErrorCode, message: string): void => {
          if (closed) {
             return
          }
          closed = true
          queue.length = 0
          queuedBytes = 0
-         reportError(new SpeechToTextError('transport', 'ElevenLabs transport failure'))
-         safeCloseSocket()
+         invokeCallback(() => events.onError?.(new SpeechToTextError(code, message, { terminal: true })))
+         safeCloseSocket(true)
          emitClose()
       }
 
-      const handleFlushBufferOverflow = (): void => {
-         if (closed) {
-            return
-         }
-         closed = true
-         queue.length = 0
-         queuedBytes = 0
-         reportError(new SpeechToTextError('rate_limited', 'audio buffer full'))
-         safeCloseSocket()
-         emitClose()
-      }
-
-      const sendFrame = (frame: string): void => {
-         const encodedBytes = TEXT_ENCODER.encode(frame).byteLength
-         if (pendingBytes() + encodedBytes > maxBufferedBytes) {
-            throw new SpeechToTextError('rate_limited', 'audio buffer full')
-         }
+      const deliverFrame = (frame: string, encodedBytes: number): void => {
          if (opened) {
             try {
                socket.send(frame)
             } catch {
-               handleSendFailure()
+               terminateWithError('transport', 'ElevenLabs transport failure')
             }
          } else {
             queue.push({ frame, encodedBytes })
@@ -353,7 +388,7 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
       const emitMalformedOnce = (): void => {
          if (!malformedErrorEmitted) {
             malformedErrorEmitted = true
-            reportError(new SpeechToTextError('provider', 'ElevenLabs malformed_frame'))
+            invokeCallback(() => events.onError?.(new SpeechToTextError('provider', 'ElevenLabs malformed_frame')))
          }
       }
 
@@ -364,7 +399,7 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
          opened = true
          while (queue.length > 0 && !closed) {
             if (pendingBytes() > maxBufferedBytes) {
-               handleFlushBufferOverflow()
+               terminateWithError('backpressure', 'audio buffer full')
                return
             }
             const item = queue.shift()
@@ -373,7 +408,7 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
                try {
                   socket.send(item.frame)
                } catch {
-                  handleSendFailure()
+                  terminateWithError('transport', 'ElevenLabs transport failure')
                   return
                }
             }
@@ -404,7 +439,7 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
             return
          }
          if (messageType === 'session_started') {
-            invokeCallback(events.onReady)
+            invokeCallback(() => events.onReady?.())
             return
          }
          if (messageType === 'partial_transcript') {
@@ -421,17 +456,26 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
          }
          const mappedError = mapElevenLabsError(messageType, parsed)
          if (mappedError !== null) {
-            reportError(new SpeechToTextError(mappedError.code, mappedError.message))
+            if (mappedError.terminal) {
+               terminateWithError(mappedError.code, mappedError.message)
+            } else {
+               invokeCallback(() => events.onError?.(new SpeechToTextError(mappedError.code, mappedError.message)))
+            }
          }
       }
 
       socket.onerror = () => {
-         if (!closed) {
-            reportError(new SpeechToTextError('transport', 'ElevenLabs transport_error'))
-         }
+         terminateWithError('transport', 'ElevenLabs transport_error')
       }
 
       socket.onclose = () => {
+         if (closed) {
+            return
+         }
+         closed = true
+         queue.length = 0
+         queuedBytes = 0
+         safeCloseSocket(false)
          emitClose()
       }
 
@@ -440,24 +484,24 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
             if (closed) {
                throw new SpeechToTextError('closed', 'Speech-to-text session is closed')
             }
-            sendFrame(
-               JSON.stringify({
-                  message_type: 'input_audio_chunk',
-                  audio_base_64: encodeBase64(chunk),
-               }),
-            )
+            const encodedBytes = EMPTY_AUDIO_FRAME_BYTES + 4 * Math.ceil(chunk.byteLength / 3)
+            if (pendingBytes() + encodedBytes > maxBufferedBytes) {
+               throw new SpeechToTextError('backpressure', 'audio buffer full')
+            }
+            const frame = JSON.stringify({
+               message_type: 'input_audio_chunk',
+               audio_base_64: encodeBase64(chunk),
+            })
+            deliverFrame(frame, encodedBytes)
          },
          endUtterance(): void {
             if (closed) {
                return
             }
-            sendFrame(
-               JSON.stringify({
-                  message_type: 'input_audio_chunk',
-                  audio_base_64: '',
-                  commit: true,
-               }),
-            )
+            if (pendingBytes() + COMMIT_FRAME_BYTES > maxBufferedBytes) {
+               throw new SpeechToTextError('backpressure', 'audio buffer full')
+            }
+            deliverFrame(COMMIT_FRAME, COMMIT_FRAME_BYTES)
          },
          close(): void {
             if (closed) {
@@ -466,7 +510,7 @@ export class ElevenLabsSpeechToText implements SpeechToTextProviderInterface {
             closed = true
             queue.length = 0
             queuedBytes = 0
-            safeCloseSocket()
+            safeCloseSocket(true)
             emitClose()
          },
       }

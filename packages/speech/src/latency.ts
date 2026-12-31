@@ -88,13 +88,13 @@ export function withLatency(
 ): SpeechToTextEventsInterface {
    return {
       ...events,
-      onPartial(text: string): void {
+      onPartial(text: string): void | PromiseLike<void> {
          tracker.markPartial()
-         events.onPartial?.(text)
+         return events.onPartial?.(text)
       },
-      onFinal(text: string): void {
+      onFinal(text: string): void | PromiseLike<void> {
          tracker.markFinal()
-         events.onFinal?.(text)
+         return events.onFinal?.(text)
       },
    }
 }

@@ -42,7 +42,12 @@ speech.stop() // interrupt
 
 `@quatrain/speech` also defines a provider-agnostic streaming speech-to-text contract and pure building blocks for voice interfaces:
 
-- **Contract** (`SpeechToTextProviderInterface`, `SpeechToTextSessionInterface`, `SpeechToTextEventsInterface`, `SpeechToTextOptionsInterface`, `SpeechToTextError`): streams 16-bit little-endian mono PCM chunks, distinguishes interim (`onPartial`) from committed (`onFinal`) transcripts, supports `manual` or `provider` end-of-utterance detection, and normalizes errors into `auth | quota | rate_limited | input | transport | closed | provider`.
+- **Contract** (`SpeechToTextProviderInterface`, `SpeechToTextSessionInterface`, `SpeechToTextEventsInterface`, `SpeechToTextOptionsInterface`, `SpeechToTextError`):
+  - Streams 16-bit little-endian mono PCM chunks, distinguishes interim (`onPartial`) from committed (`onFinal`) transcripts, and supports `manual` or `provider` end-of-utterance detection.
+  - Normalizes errors into `auth | quota | rate_limited | backpressure | input | transport | closed | provider`, where `'backpressure'` denotes local buffer saturation in the adapter and `'rate_limited'` denotes upstream throttling only.
+  - Each `SpeechToTextError` carries `readonly terminal: boolean` (default `false`): a terminal error is always followed by exactly one `onClose` and leaves the session unusable; after a non-terminal error the session stays open and usable.
+  - Under local backpressure, `sendAudio()` and `endUtterance()` throw `SpeechToTextError('backpressure')` synchronously without accepting the chunk or commit (nothing queued, nothing sent, no state change, and no `onError` emitted), so retrying later is safe and a retried commit is sent exactly once.
+  - Event callbacks in `SpeechToTextEventsInterface` may return `void | PromiseLike<void>`; adapters contain both synchronous throws and rejected promises, and `BargeIn.attach()` / `withLatency()` return the wrapped callback result so rejections remain contained.
 - **Latency tracking** (`createLatencyTracker`, `withLatency`): measures `endOfSpeechToFirstPartialMs`, `endOfSpeechToFinalMs`, and `firstPartialAt` per utterance without coupling to any provider.
 - **Voice activity detection** (`EnergyVoiceActivityDetector`, `pcm16ToFloat32`, `float32ToPcm16`): pure, DOM-free RMS detector emitting `'speech-start'` and `'speech-end'` transitions, paired with clamped little-endian PCM16 conversion helpers.
 - **Barge-in** (`BargeIn`): wraps STT events and accepts local VAD `speech-start` / `speech-end` signals to stop an active `SpeechController` once per utterance (re-armed on `onFinal`, `onError`, `onClose`, `onVoiceEnd()`, or `reset()`).

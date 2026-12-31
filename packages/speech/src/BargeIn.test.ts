@@ -240,4 +240,27 @@ describe('BargeIn', () => {
       expect(await secondRun).toBe('interrupted')
       expect(bargeIns).toBe(2)
    })
+
+   it('returns promises from wrapped async event callbacks so adapters can contain rejections', async () => {
+      const { synthesizer } = controllableSynthesizer()
+      const controller = new SpeechController([synthesizer])
+      const bargeIn = new BargeIn(controller)
+
+      const partialPromise = Promise.resolve()
+      const finalPromise = Promise.resolve()
+      const errorPromise = Promise.resolve()
+      const closePromise = Promise.resolve()
+
+      const wrapped = bargeIn.attach({
+         onPartial: () => partialPromise,
+         onFinal: () => finalPromise,
+         onError: () => errorPromise,
+         onClose: () => closePromise,
+      })
+
+      expect(wrapped.onPartial?.('hi')).toBe(partialPromise)
+      expect(wrapped.onFinal?.('hi')).toBe(finalPromise)
+      expect(wrapped.onError?.(new SpeechToTextError('transport'))).toBe(errorPromise)
+      expect(wrapped.onClose?.()).toBe(closePromise)
+   })
 })

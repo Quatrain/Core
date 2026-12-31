@@ -40,23 +40,23 @@ export class BargeIn {
    attach(events: SpeechToTextEventsInterface): SpeechToTextEventsInterface {
       return {
          ...events,
-         onPartial: (text: string): void => {
+         onPartial: (text: string): void | PromiseLike<void> => {
             if (text.trim().length > 0) {
                this.interruptIfSpeaking()
             }
-            events.onPartial?.(text)
+            return events.onPartial?.(text)
          },
-         onFinal: (text: string): void => {
+         onFinal: (text: string): void | PromiseLike<void> => {
             this.triggered = false
-            events.onFinal?.(text)
+            return events.onFinal?.(text)
          },
-         onError: (error: SpeechToTextError): void => {
+         onError: (error: SpeechToTextError): void | PromiseLike<void> => {
             this.triggered = false
-            events.onError?.(error)
+            return events.onError?.(error)
          },
-         onClose: (): void => {
+         onClose: (): void | PromiseLike<void> => {
             this.triggered = false
-            events.onClose?.()
+            return events.onClose?.()
          },
       }
    }

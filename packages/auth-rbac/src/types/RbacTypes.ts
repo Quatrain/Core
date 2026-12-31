@@ -41,11 +41,45 @@ export type AccessDecision = 'allow' | 'deny'
 
 /**
  * Field-level access mode for entity properties.
- * - 'hidden': Property is stripped from read payloads and forbidden in write payloads.
- * - 'readonly': Property is returned in read payloads but cannot be modified in write payloads.
- * - 'readwrite': Property can be freely read and modified.
+ * - 'hidden': Property is stripped from read payloads and forbidden in create/update payloads.
+ * - 'readonly': Property is returned in read payloads but forbidden in create/update payloads (backend-managed).
+ * - 'protected': Property is returned in read payloads and allowed on create (write-once), but forbidden on update.
+ * - 'readwrite': Property can be freely read, created, and updated.
  */
-export type FieldAccessMode = 'hidden' | 'readonly' | 'readwrite'
+export type FieldAccessMode = 'hidden' | 'readonly' | 'protected' | 'readwrite'
+
+/**
+ * Write operation kind used for field-level write sanitization.
+ */
+export type FieldWriteOperation = 'create' | 'update'
+
+/**
+ * Explicit allow/deny decision for an individual field operation.
+ */
+export type FieldDecision = 'allow' | 'deny'
+
+/**
+ * Detailed field-level rule supporting a base access mode and/or per-operation overrides.
+ */
+export interface FieldRuleObject {
+  /** Base field access mode. */
+  mode?: FieldAccessMode
+  /** Explicit read visibility override (e.g. 'deny' for write-only secrets). */
+  read?: FieldDecision
+  /** Explicit create permission override. */
+  create?: FieldDecision
+  /** Explicit update permission override. */
+  update?: FieldDecision
+  /** Optional whitelist of permitted values for enum-like fields. */
+  allowedValues?: unknown[]
+  /** Optional human-readable explanation. */
+  description?: string
+}
+
+/**
+ * Shorthand string mode or detailed object rule for an entity property.
+ */
+export type FieldRule = FieldAccessMode | FieldRuleObject
 
 /**
  * Subject category executing the request.
@@ -78,10 +112,83 @@ export interface RouteRule {
 export interface EntityFieldRules {
   /** Target entity or schema name (e.g. "okf-document", "user", "customer-profile") */
   entity?: string
+  /** Optional parent entity names whose defaultMode and field rules are inherited (e.g. ["PersistedBaseObject"]) */
+  inherits?: string[]
   /** Default mode applied when a property is not explicitly defined in `fields` */
   defaultMode?: FieldAccessMode
-  /** Property-to-mode mapping (e.g. { "soa": "readonly", "internalNotes": "hidden" }) */
-  fields: Record<string, FieldAccessMode>
+  /** Property-to-rule mapping (e.g. { "soa": "readonly", "orgId": "protected", "internalNotes": "hidden" }) */
+  fields: Record<string, FieldRule>
+}
+
+/**
+ * Multi-tenant scope boundary for declarative role endpoint rules.
+ */
+export type TenantScope = 'own' | 'company' | 'managed_companies' | 'all'
+
+/**
+ * Declarative endpoint permission entry inside a namespace block (one-file-per-role JSON format).
+ */
+export interface RoleEndpointRuleConfigInterface {
+  /** Path relative to the namespace (e.g. "/", "/:uid", "/**"). */
+  path: string
+  /** Allowed semantic actions or HTTP verbs. */
+  verbs: (RbacAction | HttpMethod)[]
+  /** Explicit allow/deny decision (defaults to 'allow'). */
+  access?: AccessDecision
+  /** Optional tenant scope override. */
+  scope?: TenantScope
+  /** Optional human-readable rationale. */
+  description?: string
+}
+
+/**
+ * Declarative namespace block grouping endpoint rules (one-file-per-role JSON format).
+ */
+export interface RoleNamespaceConfigInterface {
+  /** API domain namespace (e.g. "users", "widgets", or "*"). */
+  namespace: string
+  /** Default tenant scope applied to endpoints in this namespace. */
+  defaultScope?: TenantScope
+  /** Endpoint permission rules within this namespace. */
+  endpoints: RoleEndpointRuleConfigInterface[]
+}
+
+/**
+ * One-file-per-role JSON document contract compiled into a RoleDefinition.
+ */
+export interface RoleFileConfigInterface {
+  /** Optional schema version. */
+  version?: string
+  /** Optional URL prefix prepended to namespaces (defaults to '/api'). */
+  apiPrefix?: string
+  /** Unique role identifier. */
+  id: string
+  /** Human-readable role label. */
+  name: string
+  /** Optional description. */
+  description?: string
+  /** Optional parent role IDs whose permissions are inherited. */
+  inherits?: string[]
+  /** Optional subject category restrictions. */
+  subjectTypes?: SubjectType[]
+  /** Accessible namespaces and endpoints. */
+  namespaces: RoleNamespaceConfigInterface[]
+  /** Optional tarpitting configuration. */
+  tarpit?: TarpitRuleConfig
+}
+
+/**
+ * One-file-per-role entity field rights JSON document contract.
+ */
+export interface EntityRightsFileConfigInterface {
+  /** Optional schema version. */
+  version?: string
+  /** Target role identifier matching a RoleFileConfigInterface. */
+  roleId: string
+  /** Whether role hierarchy inheritance applies to entity field rules (defaults to true). */
+  inheritRoleHierarchy?: boolean
+  /** Map of entity names to field-level security policies. */
+  entities: Record<string, EntityFieldRules>
 }
 
 /**
@@ -166,14 +273,24 @@ export interface RbacRequestContext {
   user: RbacUserContext | null
   /** Evaluates route permission for a given URI and action/method */
   canAccessRoute: (uri: string, action?: RbacAction | HttpMethod) => boolean
-  /** Returns the calculated field access mode ('hidden' | 'readonly' | 'readwrite') */
+  /** Returns the calculated field access mode ('hidden' | 'readonly' | 'protected' | 'readwrite') */
   getFieldMode: (entity: string, property: string) => FieldAccessMode
-  /** Returns true if the field is editable ('readwrite') */
-  isFieldEditable: (entity: string, property: string) => boolean
-  /** Returns true if the field is visible (not 'hidden') */
+  /** Returns true if the field is writable for the given operation (defaults to 'update') */
+  isFieldEditable: (entity: string, property: string, operation?: FieldWriteOperation) => boolean
+  /** Returns true if the field is write-once ('protected') */
+  isFieldProtected: (entity: string, property: string) => boolean
+  /** Returns true if the field is visible on read */
   isFieldVisible: (entity: string, property: string) => boolean
-  /** Strips 'hidden' fields from outgoing read payloads */
+  /** Strips hidden / non-readable fields from outgoing read payloads */
   sanitizeRead: <T extends Record<string, any>>(entity: string, data: T) => Partial<T>
-  /** Strips 'hidden' and 'readonly' fields from incoming write payloads */
-  sanitizeWrite: <T extends Record<string, any>>(entity: string, data: T) => Partial<T>
+  /** Strips non-writable fields from incoming write payloads (defaults to 'update') */
+  sanitizeWrite: <T extends Record<string, any>>(
+    entity: string,
+    data: T,
+    operation?: FieldWriteOperation
+  ) => Partial<T>
+  /** Strips fields forbidden on creation (preserves 'protected' and 'readwrite' fields) */
+  sanitizeCreate: <T extends Record<string, any>>(entity: string, data: T) => Partial<T>
+  /** Strips fields forbidden on update (preserves only 'readwrite' fields) */
+  sanitizeUpdate: <T extends Record<string, any>>(entity: string, data: T) => Partial<T>
 }

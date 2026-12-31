@@ -329,4 +329,4 @@ export function DocumentEditor({ document, rbacContext }: DocumentEditorProps) {
 | **Identity Contract** | `RbacUserContext` | Immutable subject payload (`id`, `roles`, `subjectType`). |
 | **Macro-Security** | `RbacPolicyEngine` | Evaluates route paths (`/api/**`) and semantic actions (`READ`, `WRITE`). |
 | **Anti-Abuse** | `TarpitManager` | Throttles and injects latency on rogue AI agents / M2M scripts. |
-| **Micro-Security** | Field-Level Security | Strips/protects fields (`hidden`, `readonly`, `readwrite`). |
+| **Micro-Security** | Field-Level Security | Strips/protects fields (`hidden`, `readonly`, `protected` write-once, `readwrite`) via `sanitizeRead`, `sanitizeCreate`, `sanitizeUpdate`. |

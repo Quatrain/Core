@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quatrain.io/schemas/rbac-entity-rights.schema.json",
+  "title": "Quatrain RBAC Entity Field Rights (1 file per role)",
+  "description": "Defines field-level permissions for a single role across domain entities, supporting entity inheritance and hidden/readonly/protected/readwrite modes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["roleId", "entities"],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "format": "uri-reference"
+    },
+    "version": {
+      "type": "string",
+      "default": "1.0.0",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "roleId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$"
+    },
+    "inheritRoleHierarchy": {
+      "type": "boolean",
+      "default": true
+    },
+    "entities": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/EntityFieldPolicy"
+      }
+    }
+  },
+  "$defs": {
+    "EntityId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$"
+    },
+    "FieldAccessMode": {
+      "type": "string",
+      "enum": ["hidden", "readonly", "protected", "readwrite"]
+    },
+    "FieldDecision": {
+      "type": "string",
+      "enum": ["allow", "deny"]
+    },
+    "FieldRightObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        { "required": ["mode"] },
+        { "required": ["create", "update"] }
+      ],
+      "properties": {
+        "mode": { "$ref": "#/$defs/FieldAccessMode" },
+        "read": { "$ref": "#/$defs/FieldDecision" },
+        "create": { "$ref": "#/$defs/FieldDecision" },
+        "update": { "$ref": "#/$defs/FieldDecision" },
+        "allowedValues": { "type": "array", "minItems": 1 },
+        "description": { "type": "string" }
+      }
+    },
+    "FieldRule": {
+      "oneOf": [
+        { "$ref": "#/$defs/FieldAccessMode" },
+        { "$ref": "#/$defs/FieldRightObject" }
+      ]
+    },
+    "EntityFieldPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fields"],
+      "properties": {
+        "description": { "type": "string" },
+        "inherits": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/EntityId" }
+        },
+        "defaultMode": { "$ref": "#/$defs/FieldAccessMode" },
+        "fields": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/FieldRule" }
+        }
+      }
+    }
+  }
+}

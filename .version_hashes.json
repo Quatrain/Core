@@ -5,14 +5,14 @@
     "last_published": "2026-09-24T10:04:49.548Z"
   },
   "@quatrain/auth-supabase": {
-    "version": "1.2.13",
-    "hash": "2Wbiv3UWtBKuUpN4F7BmX/EotkU=-b053eba31c314ffcb5354364b98d6cd28517ea7236605dd1d849fd4a539f2aa1",
-    "last_published": "2026-09-24T10:05:02.132Z"
+    "version": "1.2.14-beta.0",
+    "hash": "kKSE9S0RopItPuaUtegy2nyLCew=-b053eba31c314ffcb5354364b98d6cd28517ea7236605dd1d849fd4a539f2aa1",
+    "last_published": "2026-12-31T08:47:19.688Z"
   },
   "@quatrain/backend": {
-    "version": "1.2.23",
-    "hash": "EJjIQ7Dm+TddLdAEub9OfXvsRb4=-989fdce0cdb7d3088b6275bac4746949a2924ec968edce66884982c396b1adb6",
-    "last_published": "2026-11-18T11:06:04.577Z"
+    "version": "1.2.24",
+    "hash": "l6d1fJZY54vOBN3JeY0ivIiSP5U=-989fdce0cdb7d3088b6275bac4746949a2924ec968edce66884982c396b1adb6",
+    "last_published": "2026-12-30T09:15:53.644Z"
   },
   "@quatrain/backend-firestore": {
     "version": "1.2.16",
@@ -20,9 +20,9 @@
     "last_published": "2026-09-24T10:05:08.198Z"
   },
   "@quatrain/backend-postgres": {
-    "version": "1.2.15-beta.0",
-    "hash": "k2W1gns7+5p4uaYUtSDrqSCj7W8=-9417789fa2df52fb01c1c827f66af1a64999eb7e03a4a2efa8b035625a1d7646",
-    "last_published": "2026-12-17T14:45:26.830Z"
+    "version": "1.2.16-beta.0",
+    "hash": "PScU5ZEcue6pj2s22lhAfNB6V6s=-b6bbf847fb54311e9d4b81462fbe8ddce86c213d0d0c822de4deeaca9b52f006",
+    "last_published": "2026-12-31T11:00:56.571Z"
   },
   "@quatrain/backend-sqlite": {
     "version": "1.1.11",
@@ -40,14 +40,14 @@
     "last_published": "2026-09-24T10:05:18.234Z"
   },
   "@quatrain/core": {
-    "version": "1.2.24-beta.0",
-    "hash": "1iD2Dm3sRsvwODa4yINFX/5H62I=-2bfd99d899b33e4ed27f8c16af561e0632f4750d893e11ccfe4c2c0674bc3866",
-    "last_published": "2026-12-09T18:24:19.643Z"
+    "version": "1.2.24",
+    "hash": "7tx47ypUbe8fmxnVuqFP9lav4Xc=-2bfd99d899b33e4ed27f8c16af561e0632f4750d893e11ccfe4c2c0674bc3866",
+    "last_published": "2026-12-30T09:15:44.844Z"
   },
   "@quatrain/log": {
-    "version": "1.2.7-beta.0",
+    "version": "1.2.7",
     "hash": "+C/nVytSEdw+jGDk1IJFcM16t7Y=-43a188576f42f95558bfd2b3c55362b45a77065afe63fa36999e3d6f2468f284",
-    "last_published": "2026-12-09T18:24:11.524Z"
+    "last_published": "2026-12-30T09:15:38.704Z"
   },
   "@quatrain/messaging": {
     "version": "1.1.6",
@@ -100,9 +100,9 @@
     "last_published": "2026-09-24T10:06:06.679Z"
   },
   "@quatrain/worker": {
-    "version": "1.2.16-beta.0",
+    "version": "1.2.16",
     "hash": "Ly95BmCezU6S83LngcGHTdI7Fo4=-6f53143406bdc785268690c0b8fe99e329613ce2a5e54e962be4f988cc845e4c",
-    "last_published": "2026-12-09T18:25:26.983Z"
+    "last_published": "2026-12-30T09:16:41.701Z"
   },
   "@quatrain/testing": {
     "version": "1.1.4",
@@ -115,9 +115,9 @@
     "last_published": "2026-11-18T11:05:59.473Z"
   },
   "@quatrain/ai-gemini": {
-    "version": "1.1.9-beta.0",
+    "version": "1.1.9",
     "hash": "iSej6q967vEXAN1oqeZWV2biFOw=-ed6c752b0446959c48c5d9887528a2f2a505c2102e352ef0fadad6eba6e3192f",
-    "last_published": "2026-12-09T17:18:26.605Z"
+    "last_published": "2026-12-30T09:16:03.601Z"
   },
   "@quatrain/api": {
     "version": "1.1.8",
@@ -135,9 +135,9 @@
     "last_published": "2026-07-19T14:46:35.236Z"
   },
   "@quatrain/app": {
-    "version": "1.1.25-beta.0",
+    "version": "1.1.25",
     "hash": "QTIWtdc9etQKcjb7OEdPu8T7h50=-79ddbc50e793edbbc6bfe33d5dab6b0a6cd9ffa4a314026cef8e9d15534e8806",
-    "last_published": "2026-12-18T08:53:39.152Z"
+    "last_published": "2026-12-30T09:17:14.290Z"
   },
   "@quatrain/auth-oidc": {
     "version": "1.1.5",
@@ -150,9 +150,9 @@
     "last_published": "2026-06-09T14:30:36.173Z"
   },
   "@quatrain/backend-migrations": {
-    "version": "1.1.7-beta.0",
-    "hash": "JCrWgX0IHOY+7r/bpSqBDw77lU4=-d5f891adfd77fa17c35d01aa8aa461c16916cd244c79550dbbd0c730678d13ba",
-    "last_published": "2026-12-22T15:38:12.763Z"
+    "version": "1.1.8-beta.0",
+    "hash": "UrvbSOnQM7S3PjNwew4dwdce+JI=-d5f891adfd77fa17c35d01aa8aa461c16916cd244c79550dbbd0c730678d13ba",
+    "last_published": "2026-12-31T11:00:12.487Z"
   },
   "@quatrain/code": {
     "version": "1.1.4",
@@ -305,9 +305,9 @@
     "last_published": "2026-07-26T20:12:54.259Z"
   },
   "@quatrain/auth": {
-    "version": "1.2.14",
-    "hash": "0In59QbOlvTkhAg1WMBYyb4YcFQ=-7dcf5649d363751505f90463684c588c3c776e731aad9e5408b9271d4a722074",
-    "last_published": "2026-09-24T10:04:48.011Z"
+    "version": "1.2.15-beta.0",
+    "hash": "O/mCs2ANVEsXWP0lzklAfMa2Dzs=-7dcf5649d363751505f90463684c588c3c776e731aad9e5408b9271d4a722074",
+    "last_published": "2026-12-31T08:46:48.293Z"
   },
   "@quatrain/cloudwrapper": {
     "version": "1.2.4",
@@ -315,9 +315,9 @@
     "last_published": "2026-09-24T10:05:15.474Z"
   },
   "@quatrain/okf": {
-    "version": "1.0.9-beta.0",
+    "version": "1.0.9",
     "hash": "XqjnoaglSPfgMNRp8xygZcljKY0=-468d28c9dc928e8acc462a2209103ea65025981bbcf69f9872ca8c0bcdd3dee2",
-    "last_published": "2026-12-09T19:24:54.640Z"
+    "last_published": "2026-12-30T09:16:26.149Z"
   },
   "@quatrain/state-machine": {
     "version": "1.0.2",
@@ -395,9 +395,9 @@
     "last_published": "2026-09-24T10:05:51.449Z"
   },
   "@quatrain/auth-rbac": {
-    "version": "1.0.2",
-    "hash": "6mGOO1kiW7vRMolxNwNUMaQSpTs=-add1f403a9032c9789ae8d72cf45f315a782097286c3eb1a5e327fe62a5e495c",
-    "last_published": "2026-11-19T10:37:55.022Z"
+    "version": "1.0.4-beta.0",
+    "hash": "5iTJOtJ6czzpttjjF2+qlamcDPA=-add1f403a9032c9789ae8d72cf45f315a782097286c3eb1a5e327fe62a5e495c",
+    "last_published": "2026-12-31T08:46:51.627Z"
   },
   "@quatrain/ai-openai": {
     "version": "1.1.3",
@@ -475,8 +475,8 @@
     "last_published": "2026-11-18T11:07:09.433Z"
   },
   "@quatrain/okf-content": {
-    "version": "0.1.0-beta.5",
+    "version": "0.1.0",
     "hash": "vDvrsgQKPw8I4z6ounRx5UEM66I=-83ffe1374c1bc63422802d3d12a590a978ea61c2ba65f5a0316e5e3a7a228d3b",
-    "last_published": "2026-12-22T15:39:08.917Z"
+    "last_published": "2026-12-30T09:16:58.412Z"
   }
 }

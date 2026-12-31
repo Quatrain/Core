@@ -1,6 +1,6 @@
 {
   "name": "@quatrain/auth",
-  "version": "1.2.14",
+  "version": "1.2.15-beta.0",
   "license": "AGPL-3.0-only",
   "description": "Auth adapters commons",
   "main": "dist/index.js",

@@ -227,4 +227,199 @@ describe('RbacPolicyEngine', () => {
       expect(res3.isThrottled).toBe(true)
     })
   })
+
+  describe('Protected (write-once) Mode & Create/Update Sanitization', () => {
+    const protectedRoles: RoleDefinition[] = [
+      {
+        id: 'viewer',
+        name: 'Viewer',
+        entities: {
+          widget: {
+            defaultMode: 'readonly',
+            fields: {
+              internalSecret: 'hidden'
+            }
+          }
+        }
+      },
+      {
+        id: 'editor',
+        name: 'Editor',
+        inherits: ['viewer'],
+        entities: {
+          widget: {
+            defaultMode: 'readwrite',
+            fields: {
+              orgId: 'protected',
+              createdAt: 'readonly',
+              createdBy: 'readonly',
+              internalSecret: 'hidden',
+              apiToken: { mode: 'readwrite', read: 'deny' }
+            }
+          }
+        }
+      },
+      {
+        id: 'admin',
+        name: 'Admin',
+        inherits: ['editor'],
+        entities: {
+          widget: {
+            defaultMode: 'readwrite',
+            fields: {
+              orgId: 'readwrite',
+              createdAt: 'readonly'
+            }
+          }
+        }
+      }
+    ]
+
+    let protectedEngine: RbacPolicyEngine
+
+    beforeEach(() => {
+      protectedEngine = new RbacPolicyEngine(protectedRoles)
+    })
+
+    it('resolves protected mode with precedence readwrite > protected > readonly > hidden', () => {
+      const viewer: RbacUserContext = { id: 'u1', roles: ['viewer'] }
+      const editor: RbacUserContext = { id: 'u2', roles: ['editor'] }
+      const admin: RbacUserContext = { id: 'u3', roles: ['admin'] }
+
+      expect(protectedEngine.getFieldAccess(viewer, 'widget', 'orgId')).toBe('readonly')
+      expect(protectedEngine.getFieldAccess(editor, 'widget', 'orgId')).toBe('protected')
+      expect(protectedEngine.isFieldProtected(editor, 'widget', 'orgId')).toBe(true)
+      expect(protectedEngine.getFieldAccess(admin, 'widget', 'orgId')).toBe('readwrite')
+      expect(protectedEngine.isFieldProtected(admin, 'widget', 'orgId')).toBe(false)
+    })
+
+    it('allows protected fields on create but strips them on update while always stripping readonly and hidden', () => {
+      const editor: RbacUserContext = { id: 'u2', roles: ['editor'] }
+      const payload = {
+        title: 'Acme Widget',
+        orgId: 'orgs/acme',
+        createdAt: 1700000000000,
+        createdBy: 'users/spoofed',
+        internalSecret: 'top-secret',
+        apiToken: 'tok_live_123'
+      }
+
+      const created = protectedEngine.sanitizeCreate(editor, 'widget', payload)
+      expect(created).toEqual({
+        title: 'Acme Widget',
+        orgId: 'orgs/acme',
+        apiToken: 'tok_live_123'
+      })
+
+      const updated = protectedEngine.sanitizeUpdate(editor, 'widget', payload)
+      expect(updated).toEqual({
+        title: 'Acme Widget',
+        apiToken: 'tok_live_123'
+      })
+
+      // Default sanitizeWrite behaves safely as update
+      const defaultWrite = protectedEngine.sanitizeWrite(editor, 'widget', payload)
+      expect(defaultWrite).toEqual(updated)
+
+      const explicitCreate = protectedEngine.sanitizeWrite(editor, 'widget', payload, 'create')
+      expect(explicitCreate).toEqual(created)
+    })
+
+    it('strips write-only fields (read: deny) on sanitizeRead while keeping them writable', () => {
+      const editor: RbacUserContext = { id: 'u2', roles: ['editor'] }
+      const record = {
+        title: 'Acme Widget',
+        orgId: 'orgs/acme',
+        createdAt: 1700000000000,
+        internalSecret: 'top-secret',
+        apiToken: 'tok_live_123'
+      }
+
+      expect(protectedEngine.isFieldVisible(editor, 'widget', 'apiToken')).toBe(false)
+      expect(protectedEngine.isFieldWritable(editor, 'widget', 'apiToken', 'create')).toBe(true)
+      expect(protectedEngine.isFieldWritable(editor, 'widget', 'apiToken', 'update')).toBe(true)
+
+      const readable = protectedEngine.sanitizeRead(editor, 'widget', record)
+      expect(readable).toEqual({
+        title: 'Acme Widget',
+        orgId: 'orgs/acme',
+        createdAt: 1700000000000
+      })
+    })
+  })
+
+  describe('Entity Policy Inheritance & Layered Registration', () => {
+    it('resolves transitive entity inheritance and allows layered application overrides', () => {
+      const layeredEngine = new RbacPolicyEngine([
+        {
+          id: 'editor',
+          name: 'Editor',
+          entities: {
+            widget: {
+              inherits: ['PersistedBaseObject'],
+              fields: {
+                orgId: 'protected'
+              }
+            }
+          }
+        }
+      ])
+
+      // Layer 1: core defaults
+      layeredEngine.registerEntityPolicies({
+        BaseObject: {
+          defaultMode: 'readwrite',
+          fields: {
+            createdAt: 'readonly',
+            createdBy: 'readonly'
+          }
+        }
+      })
+
+      // Layer 2: backend defaults
+      layeredEngine.registerEntityPolicies({
+        PersistedBaseObject: {
+          inherits: ['BaseObject'],
+          fields: {
+            uid: 'readonly',
+            path: 'readonly'
+          }
+        }
+      })
+
+      const editor: RbacUserContext = { id: 'u1', roles: ['editor'] }
+
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'createdAt')).toBe('readonly')
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'uid')).toBe('readonly')
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'orgId')).toBe('protected')
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'title')).toBe('readwrite')
+
+      // Layer 3: selective override on BaseObject preserves other fields
+      layeredEngine.registerEntityPolicy('BaseObject', {
+        fields: {
+          createdBy: 'hidden'
+        }
+      })
+
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'createdBy')).toBe('hidden')
+      expect(layeredEngine.getFieldAccess(editor, 'widget', 'createdAt')).toBe('readonly')
+    })
+
+    it('handles cyclic entity inheritance without infinite recursion', () => {
+      const cyclicEngine = new RbacPolicyEngine([
+        {
+          id: 'editor',
+          name: 'Editor',
+          entities: {
+            nodeA: { inherits: ['nodeB'], fields: { a: 'readonly' } },
+            nodeB: { inherits: ['nodeA'], fields: { b: 'protected' } }
+          }
+        }
+      ])
+
+      const editor: RbacUserContext = { id: 'u1', roles: ['editor'] }
+      expect(cyclicEngine.getFieldAccess(editor, 'nodeA', 'b')).toBe('protected')
+      expect(cyclicEngine.getFieldAccess(editor, 'nodeA', 'unknown')).toBe('readwrite')
+    })
+  })
 })

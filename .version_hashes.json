@@ -20,9 +20,9 @@
     "last_published": "2026-09-24T10:05:08.198Z"
   },
   "@quatrain/backend-postgres": {
-    "version": "1.2.15",
-    "hash": "k2W1gns7+5p4uaYUtSDrqSCj7W8=-9417789fa2df52fb01c1c827f66af1a64999eb7e03a4a2efa8b035625a1d7646",
-    "last_published": "2026-12-30T09:16:12.742Z"
+    "version": "1.2.16-beta.0",
+    "hash": "PScU5ZEcue6pj2s22lhAfNB6V6s=-b6bbf847fb54311e9d4b81462fbe8ddce86c213d0d0c822de4deeaca9b52f006",
+    "last_published": "2026-12-31T11:00:56.571Z"
   },
   "@quatrain/backend-sqlite": {
     "version": "1.1.11",
@@ -150,9 +150,9 @@
     "last_published": "2026-06-09T14:30:36.173Z"
   },
   "@quatrain/backend-migrations": {
-    "version": "1.1.7",
-    "hash": "JCrWgX0IHOY+7r/bpSqBDw77lU4=-d5f891adfd77fa17c35d01aa8aa461c16916cd244c79550dbbd0c730678d13ba",
-    "last_published": "2026-12-30T09:16:09.496Z"
+    "version": "1.1.8-beta.0",
+    "hash": "UrvbSOnQM7S3PjNwew4dwdce+JI=-d5f891adfd77fa17c35d01aa8aa461c16916cd244c79550dbbd0c730678d13ba",
+    "last_published": "2026-12-31T11:00:12.487Z"
   },
   "@quatrain/code": {
     "version": "1.1.4",

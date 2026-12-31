@@ -1,6 +1,6 @@
 {
   "name": "@quatrain/backend-postgres",
-  "version": "1.2.15",
+  "version": "1.2.16-beta.0",
   "license": "AGPL-3.0-only",
   "description": "Backend adapter for Postgres",
   "main": "dist/index.js",

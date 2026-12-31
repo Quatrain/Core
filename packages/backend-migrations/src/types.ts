@@ -200,6 +200,34 @@ export interface MigrationSessionInterface {
 }
 
 /**
+ * Session able to run a whole SQL script (split and executed by the target).
+ */
+export interface SqlScriptSessionInterface {
+   /**
+    * Splits and executes a SQL script on the active session.
+    *
+    * @param sql - Raw SQL script text.
+    */
+   runScript(sql: string): Promise<void>
+}
+
+/**
+ * Type guard identifying a session implementing {@link SqlScriptSessionInterface}.
+ *
+ * @param session - Unknown value to inspect.
+ * @returns True when `session` is a non-null object with a `runScript` method.
+ */
+export function isSqlScriptSession(
+   session: unknown
+): session is SqlScriptSessionInterface {
+   return (
+      typeof session === 'object' &&
+      session !== null &&
+      typeof Reflect.get(session, 'runScript') === 'function'
+   )
+}
+
+/**
  * Backend-agnostic migration target capable of opening sessions.
  */
 export interface MigrationTargetInterface {

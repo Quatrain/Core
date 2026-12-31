@@ -385,4 +385,44 @@ describe('PostgresAdapter.withSession', () => {
          await single.disconnect()
       }
    }, 10000)
+
+   test('destroys the connection on release when discard is true (success and error)', async () => {
+      type ConnectableAdapter = { _connect: () => Promise<PoolClient> }
+      const realConnect = (PostgresAdapter.prototype as unknown as ConnectableAdapter)._connect.bind(adapter)
+      const releaseSpies: jest.SpyInstance[] = []
+
+      const connectSpy = jest
+         .spyOn(adapter as unknown as ConnectableAdapter, '_connect')
+         .mockImplementation(async () => {
+            const conn = await realConnect()
+            releaseSpies.push(jest.spyOn(conn, 'release'))
+            return conn
+         })
+
+      try {
+         await adapter.withSession(
+            async (session) => {
+               await session.query('SELECT 1')
+            },
+            { discard: true }
+         )
+         expect(releaseSpies[0]).toHaveBeenCalledTimes(1)
+         expect(releaseSpies[0]).toHaveBeenCalledWith(true)
+
+         const failure = new Error('discard error')
+         await expect(
+            adapter.withSession(
+               async (session) => {
+                  await session.query('SELECT 1')
+                  throw failure
+               },
+               { discard: true }
+            )
+         ).rejects.toBe(failure)
+         expect(releaseSpies[1]).toHaveBeenCalledTimes(1)
+         expect(releaseSpies[1]).toHaveBeenCalledWith(true)
+      } finally {
+         connectSpy.mockRestore()
+      }
+   })
 })

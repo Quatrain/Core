@@ -235,4 +235,55 @@ describe('describeError', () => {
       expect(describeError(throwingToStringObject)).toBe('non-error value')
       expect(describeError(throwingToStringError)).toBe('Error')
    })
+
+   it('appends statement index when error carries a positive integer statementIndex', () => {
+      class DatabaseError extends Error {
+         public readonly code: string
+         constructor(message: string, code: string) {
+            super(message)
+            this.code = code
+         }
+      }
+
+      const coded = Object.assign(
+         new DatabaseError('syntax error near secret=xyz', '42601'),
+         { statementIndex: 3 }
+      )
+      expect(describeError(coded)).toBe('DatabaseError (42601) at statement 3')
+
+      const uncoded = Object.assign(new Error('secret=xyz'), {
+         statementIndex: 2,
+      })
+      expect(describeError(uncoded)).toBe('Error at statement 2')
+   })
+
+   it('ignores non-positive, non-integer, or non-numeric statementIndex values', () => {
+      const zero = Object.assign(new Error('msg'), {
+         code: '42601',
+         statementIndex: 0,
+      })
+      const negative = Object.assign(new Error('msg'), {
+         code: '42601',
+         statementIndex: -2,
+      })
+      const floatVal = Object.assign(new Error('msg'), {
+         code: '42601',
+         statementIndex: 1.5,
+      })
+      const nanVal = Object.assign(new Error('msg'), {
+         code: '42601',
+         statementIndex: Number.NaN,
+      })
+      const stringVal = Object.assign(new Error('msg'), {
+         code: '42601',
+         statementIndex: '3',
+      })
+
+      expect(describeError(zero)).toBe('Error (42601)')
+      expect(describeError(negative)).toBe('Error (42601)')
+      expect(describeError(floatVal)).toBe('Error (42601)')
+      expect(describeError(nanVal)).toBe('Error (42601)')
+      expect(describeError(stringVal)).toBe('Error (42601)')
+      expect(describeError({ statementIndex: 1 })).toBe('non-error value')
+   })
 })

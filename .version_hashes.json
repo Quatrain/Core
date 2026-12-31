@@ -5,9 +5,9 @@
     "last_published": "2026-09-24T10:04:49.548Z"
   },
   "@quatrain/auth-supabase": {
-    "version": "1.2.13",
-    "hash": "2Wbiv3UWtBKuUpN4F7BmX/EotkU=-b053eba31c314ffcb5354364b98d6cd28517ea7236605dd1d849fd4a539f2aa1",
-    "last_published": "2026-09-24T10:05:02.132Z"
+    "version": "1.2.14-beta.0",
+    "hash": "kKSE9S0RopItPuaUtegy2nyLCew=-b053eba31c314ffcb5354364b98d6cd28517ea7236605dd1d849fd4a539f2aa1",
+    "last_published": "2026-12-31T08:47:19.688Z"
   },
   "@quatrain/backend": {
     "version": "1.2.24",
@@ -305,9 +305,9 @@
     "last_published": "2026-07-26T20:12:54.259Z"
   },
   "@quatrain/auth": {
-    "version": "1.2.14",
-    "hash": "0In59QbOlvTkhAg1WMBYyb4YcFQ=-7dcf5649d363751505f90463684c588c3c776e731aad9e5408b9271d4a722074",
-    "last_published": "2026-09-24T10:04:48.011Z"
+    "version": "1.2.15-beta.0",
+    "hash": "O/mCs2ANVEsXWP0lzklAfMa2Dzs=-7dcf5649d363751505f90463684c588c3c776e731aad9e5408b9271d4a722074",
+    "last_published": "2026-12-31T08:46:48.293Z"
   },
   "@quatrain/cloudwrapper": {
     "version": "1.2.4",
@@ -395,9 +395,9 @@
     "last_published": "2026-09-24T10:05:51.449Z"
   },
   "@quatrain/auth-rbac": {
-    "version": "1.0.3",
-    "hash": "demmr/dKGsNcOnR3HYtuzSiwBn8=-add1f403a9032c9789ae8d72cf45f315a782097286c3eb1a5e327fe62a5e495c",
-    "last_published": "2026-12-30T09:16:48.100Z"
+    "version": "1.0.4-beta.0",
+    "hash": "5iTJOtJ6czzpttjjF2+qlamcDPA=-add1f403a9032c9789ae8d72cf45f315a782097286c3eb1a5e327fe62a5e495c",
+    "last_published": "2026-12-31T08:46:51.627Z"
   },
   "@quatrain/ai-openai": {
     "version": "1.1.3",

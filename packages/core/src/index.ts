@@ -43,6 +43,13 @@ import { Persisted } from './components/types/Persisted'
 import { Meta } from './components/types/Payload'
 
 import { normalizeForMsgPack } from './common/msgpack'
+import {
+   coreRbacEntityPolicies,
+   CoreRbacEntityPolicyInterface,
+   CoreRbacFieldAccessMode,
+   CoreRbacFieldRule,
+   CoreRbacFieldRuleObjectInterface,
+} from './rbac/defaultEntityPolicies'
 
 // Import types, interfaces, and exceptions from the leaf package
 import {
@@ -81,6 +88,7 @@ export {
    FileProperty,
    ObjectUri,
    normalizeForMsgPack,
+   coreRbacEntityPolicies,
    DataObject,
    AbstractObject,
    BaseObject,
@@ -123,4 +131,8 @@ export type {
    BaseObjectClass,
    Persisted,
    Meta,
+   CoreRbacEntityPolicyInterface,
+   CoreRbacFieldAccessMode,
+   CoreRbacFieldRule,
+   CoreRbacFieldRuleObjectInterface,
 }
